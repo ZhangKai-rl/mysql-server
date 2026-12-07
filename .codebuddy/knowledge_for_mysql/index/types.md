@@ -89,6 +89,88 @@ InnoDB 是索引组织表（第 1 条）——**表就是一棵 B-tree**。所�
 
 ★ 代价（实务要点）：`GEN_CLUST_INDEX` 的 6 字节 rowid **完全由引擎掌控**，用户看不到也用不了；且它是**插入顺序递增**的，虽然对插入友好（顺序写），但**二级索引里存的都是这个无意义的 rowid**，无法通过它做任何业务定位。这也是"每张 InnoDB 表都应该有显式主键"的物理层理由（另一层理由是复制，见 [`../server/replication/replication.md`](../server/replication/replication.md)）。
 
+#### 代码：`GEN_CLUST_INDEX` 是 0 个用户字段建出来的
+
+创建现场（`storage/innobase/dict/dict0dd.cc:3206-3241`）：
+
+```c
+  /* Create the keys */
+  if (m_form->s->keys == 0 || m_form->s->primary_key == MAX_KEY) {
+    /* Create an index which is used as the clustered index;
+    order the rows by the hidden InnoDB column DB_ROW_ID. */
+
+    dict_index_t *index = dict_mem_index_create(
+        m_table->name.m_name, "GEN_CLUST_INDEX", 0, DICT_CLUSTERED, 0);
+    index->n_uniq = 0;
+
+    dberr_t new_err =
+        dict_index_add_to_cache(m_table, index, index->page, false);
+    if (new_err != DB_SUCCESS) {
+      error = HA_ERR_GENERIC;
+      goto dd_error;
+    }
+```
+
+/* 【注】★ 参数是 `DICT_CLUSTERED`（**裸值，没有 `DICT_UNIQUE`**）+ `n_fields = 0`，
+   且 `n_uniq = 0`。这就是前面 `dict_index_is_auto_gen_clust()` 用 `type == DICT_CLUSTERED`
+   等值判断能成立的原因。名字常量：`dict0mem.h:1046-1048` 的
+   `const char innobase_index_reserve_name[] = "GEN_CLUST_INDEX";`。 */
+
+系统列是在内部 builder 里补的（`storage/innobase/dict/dict0dict.cc:2957-3158`，节选）：
+
+```c
+/** Builds the internal dictionary cache representation for a clustered
+ index, containing also system fields not defined by the user.
+ @return own: the internal representation of the clustered index */
+static dict_index_t *dict_index_build_internal_clust(
+    const dict_table_t *table, /*!< in: table */
+    dict_index_t *index)       /*!< in: user representation of
+                               a clustered index */
+{
+  ...
+  /* Create a new index object with certainly enough fields */
+  dict_index_t *new_index =
+      dict_mem_index_create(table->name.m_name, index->name, table->space,
+                            index->type, index->n_fields + total_cols_in_table);
+
+  /* Copy other relevant data from the old index struct to the new
+  struct: it inherits the values */
+
+  new_index->n_user_defined_cols = index->n_fields;
+
+  new_index->id = index->id;
+
+  /* Copy the fields of index */
+  dict_index_copy(new_index, index, table, 0, index->n_fields);
+
+  if (dict_index_is_unique(index)) {
+    /* Only the fields defined so far are needed to identify
+    the index entry uniquely */
+
+    new_index->n_uniq = new_index->n_def;
+  } else {
+    /* Also the row id is needed to identify the entry */
+    new_index->n_uniq = 1 + new_index->n_def;
+  }
+  ...
+  /* Add ROW ID */
+  if (!dict_index_is_unique(index)) {
+    dict_index_add_col(new_index, table, table->get_sys_col(DATA_ROW_ID), 0,
+                       true);
+    set_phy_pos(table->get_sys_col(DATA_ROW_ID));
+    trx_id_pos++;
+  }
+
+  /* Add TRX ID */
+  dict_index_add_col(new_index, table, table->get_sys_col(DATA_TRX_ID), 0,
+                     true);
+  set_phy_pos(table->get_sys_col(DATA_TRX_ID));
+```
+
+/* 【注】★ 关键在那句 `if (!dict_index_is_unique(index))` ——**只有非唯一的隐藏聚簇索引
+   才补 `DATA_ROW_ID`**，且此时 `n_uniq = 1 + n_def` 恰好把 rowid 算进唯一键。
+   显式主键是 unique 的，所以**不会**补 rowid。这就是为什么"有主键的表看不到 DB_ROW_ID"。 */
+
 ### ★ 为什么要"不可见索引"这个语义
 
 `ALTER TABLE ... ALTER INDEX idx INVISIBLE` 让索引对优化器不可见，但**物理上仍然存在、仍在维护**。为什么需要这种"半死不活"的状态：
@@ -244,6 +326,418 @@ if (len1 == UNIV_SQL_NULL || len2 == UNIV_SQL_NULL) {
 
 **NULL 最小**，且降序下翻转为最大。注意 `rem0cmp.cc:48-65` 文件头注释写的 "SQL null is bigger" 已过时，与代码矛盾——以代码为准。唯一索引与 NULL：`!nulls_equal` 时 entry 任一 unique 列为 NULL → 直接不冲突（`NULL != NULL`，`row0ins.cc:1905-1911`）。
 
+### ★ 索引类型的三层表示（总纲）
+
+索引类型在 8.0 里不是一套枚举，而是**三层各有一套**：
+
+| 层 | 载体 | 谁在用 |
+|---|---|---|
+| SQL / DD | `enum ha_key_alg` + `dd::Index::enum_index_algorithm` | 优化器、DD、语法 |
+| handler | `Table_flags` / `index_flags()` / `KEY::flags` | 能力声明、key part 判定 |
+| InnoDB | `dict_index_t::type`（`DICT_*` 位） + `FIL_PAGE_*` 页类型 | 存储、分裂、页格式 |
+
+#### 第一层：`enum ha_key_alg`（在 `include/my_base.h`，不是 `sql/handler.h`）
+
+```c
+enum ha_key_alg {
+  /**
+    Used for cases when key algorithm which is supported by SE can't be
+    described by one of other classes from this enum (@sa Federated,
+    PerfSchema SE, @sa dd::Index::IA_SE_SPECIFIC).
+
+    @note Assigned as default value for key algorithm by parser, replaced by
+          SEs default algorithm for keys in mysql_prepare_create_table().
+  */
+  HA_KEY_ALG_SE_SPECIFIC = 0,
+  HA_KEY_ALG_BTREE = 1,   /* B-tree. */
+  HA_KEY_ALG_RTREE = 2,   /* R-tree, for spatial searches */
+  HA_KEY_ALG_HASH = 3,    /* HASH keys (HEAP, NDB). */
+  HA_KEY_ALG_FULLTEXT = 4 /* FULLTEXT. */
+};
+```
+
+/* 【注】★ `HA_KEY_ALG_UNDEF` **不存在**——8.0 改名 `HA_KEY_ALG_SE_SPECIFIC`（首值 0）。
+   注释解释了它的用途：**解析器给的算法默认值**，在 `mysql_prepare_create_table()`
+   里被各引擎的默认算法替换掉。 */
+
+DD 侧的两套枚举（`sql/dd/types/index.h:60-72`）：
+
+```c
+  enum enum_index_type  // similar to Keytype in sql_class.h but w/o FOREIGN_KEY
+  { IT_PRIMARY = 1,
+    IT_UNIQUE,
+    IT_MULTIPLE,
+    IT_FULLTEXT,
+    IT_SPATIAL };
+  enum enum_index_algorithm  // similar to ha_key_alg
+  { IA_SE_SPECIFIC = 1,
+    IA_BTREE,
+    IA_RTREE,
+    IA_HASH,
+    IA_FULLTEXT };
+```
+
+两层之间的双向 switch（`sql/dd_table_share.cc:201-224`，DD→SQL；`sql/dd/dd_table.cc:783-807` 是逆）：
+
+```c
+static enum ha_key_alg dd_get_old_index_algorithm_type(
+    dd::Index::enum_index_algorithm type) {
+  switch (type) {
+    case dd::Index::IA_SE_SPECIFIC:
+      return HA_KEY_ALG_SE_SPECIFIC;
+
+    case dd::Index::IA_BTREE:
+      return HA_KEY_ALG_BTREE;
+
+    case dd::Index::IA_RTREE:
+      return HA_KEY_ALG_RTREE;
+
+    case dd::Index::IA_HASH:
+      return HA_KEY_ALG_HASH;
+
+    case dd::Index::IA_FULLTEXT:
+      return HA_KEY_ALG_FULLTEXT;
+
+    default:
+      assert(!"Should not hit here"); /* purecov: deadcode */
+  }
+
+  return HA_KEY_ALG_SE_SPECIFIC;
+}
+```
+
+#### key part 的存储格式：`enum ha_base_keytype`
+
+`include/my_base.h:437-464`——**它描述的是"这个 key part 怎么编码"，不是"索引是什么类型"**：
+
+```c
+/* The following is parameter to ha_create(); keytypes */
+
+enum ha_base_keytype {
+  HA_KEYTYPE_END = 0,
+  HA_KEYTYPE_TEXT = 1,   /* Key is sorted as letters */
+  HA_KEYTYPE_BINARY = 2, /* Key is sorted as unsigned chars */
+  HA_KEYTYPE_SHORT_INT = 3,
+  HA_KEYTYPE_LONG_INT = 4,
+  HA_KEYTYPE_FLOAT = 5,
+  HA_KEYTYPE_DOUBLE = 6,
+  HA_KEYTYPE_NUM = 7, /* Not packed num with pre-space */
+  HA_KEYTYPE_USHORT_INT = 8,
+  HA_KEYTYPE_ULONG_INT = 9,
+  HA_KEYTYPE_LONGLONG = 10,
+  HA_KEYTYPE_ULONGLONG = 11,
+  HA_KEYTYPE_INT24 = 12,
+  HA_KEYTYPE_UINT24 = 13,
+  HA_KEYTYPE_INT8 = 14,
+  /* Varchar (0-255 bytes) with length packed with 1 byte */
+  HA_KEYTYPE_VARTEXT1 = 15,   /* Key is sorted as letters */
+  HA_KEYTYPE_VARBINARY1 = 16, /* Key is sorted as unsigned chars */
+  /* Varchar (0-65535 bytes) with length packed with 2 bytes */
+  HA_KEYTYPE_VARTEXT2 = 17,   /* Key is sorted as letters */
+  HA_KEYTYPE_VARBINARY2 = 18, /* Key is sorted as unsigned chars */
+  HA_KEYTYPE_BIT = 19
+};
+
+#define HA_MAX_KEYTYPE 31 /* Must be log2-1 */
+```
+
+/* 【注】★ 注意 `TEXT` vs `BINARY`、`VARTEXT1`/`VARTEXT2` 这种区分——
+   它决定的是**排序规则（collation 参与与否）与长度打包宽度（1 字节还是 2 字节）**，
+   这是同一个列在不同字符集下 key part 长度不一样的原因。 */
+
+#### 第二层：handler 的能力声明
+
+`Table_flags`（`sql/handler.h:210-274`，节选与索引相关的）：
+
+```c
+/*
+  Can the storage engine handle spatial data.
+  Used to check that no spatial attributes are declared unless
+  the storage engine is capable of handling it.
+*/
+#define HA_CAN_GEOMETRY (1 << 4)
+/*
+  Is the storage engine capable of defining an index of a prefix on a
+  BLOB attribute.
+*/
+#define HA_CAN_INDEX_BLOBS (1 << 10)
+/*
+  Can't define a table without primary key (and cannot handle a table
+  with hidden primary key)
+*/
+#define HA_REQUIRE_PRIMARY_KEY (1 << 12)
+#define HA_CAN_RTREEKEYS (1 << 17)
+/*
+  Does the storage engine support fulltext indexes.
+*/
+#define HA_CAN_FULLTEXT (1 << 21)
+```
+
+以及 8.0 新增的一批（`sql/handler.h:329-515`）：
+
+```c
+#define HA_CAN_BIT_FIELD (1 << 28)
+#define HA_ANY_INDEX_MAY_BE_UNIQUE (1 << 30)
+#define HA_CAN_FULLTEXT_EXT (1LL << 39)   /* Engine supports extended fulltext API */
+#define HA_CAN_FULLTEXT_HINTS (1LL << 43) /* Handler supports FULLTEXT hints */
+#define HA_GENERATED_COLUMNS (1LL << 46)  /* Handler supports Generated Columns */
+#define HA_CAN_INDEX_VIRTUAL_GENERATED_COLUMN (1LL << 47)
+#define HA_DESCENDING_INDEX (1LL << 48)   /* Supports descending indexes */
+#define HA_SUPPORTS_GEOGRAPHIC_GEOMETRY_COLUMN (1LL << 50)
+#define HA_MULTI_VALUED_KEY_SUPPORT (1LL << 55) /* Supports multi-valued index */
+```
+
+★ **纠错**：`HA_CLUSTERED_INDEX` **不存在**（全仓 0 命中）；`HA_GENERATED_COLUMN`（单数）真名是 `HA_GENERATED_COLUMNS`；
+`HA_KEYREAD_ONLY` 是 **`index_flags()` 位（= 64）**，不是 `Table_flags`；
+`HA_SPATIAL` / `HA_FULLTEXT` 是 `KEY::flags` 位（`include/my_base.h`），不在 `handler.h`。
+
+`index_flags()`（`sql/handler.h:517-577`）：
+
+```c
+#define HA_READ_NEXT 1 /* TODO really use this flag */
+#define HA_READ_PREV 2
+#define HA_READ_ORDER 4
+#define HA_READ_RANGE 8
+#define HA_ONLY_WHOLE_INDEX 16
+#define HA_TABLE_SCAN_ON_NULL 32
+#define HA_KEYREAD_ONLY 64
+#define HA_KEY_SCAN_NOT_ROR 128
+#define HA_DO_INDEX_COND_PUSHDOWN 256 /* Supports Index Condition Pushdown */
+```
+
+`KEY::flags`（`include/my_base.h:466-527`）：
+
+```c
+/** Do not allow duplicate records. */
+#define HA_NOSAME 1
+...
+/** Full-text key. */
+#define HA_FULLTEXT (1 << 7)
+...
+/** Spatial key. */
+#define HA_SPATIAL (1 << 10)
+...
+/** Key was automatically created to support Foreign Key constraint. */
+#define HA_GENERATED_KEY (1 << 13)
+
+/* The combination of the above can be used for key type comparison. */
+#define HA_KEYFLAG_MASK                                                       \
+  (HA_NOSAME | HA_PACK_KEY | HA_AUTO_KEY | HA_BINARY_PACK_KEY | HA_FULLTEXT | \
+   HA_UNIQUE_CHECK | HA_SPATIAL | HA_NULL_ARE_EQUAL | HA_GENERATED_KEY)
+
+/** Fulltext index uses [pre]parser */
+#define HA_USES_PARSER (1 << 14)
+```
+
+#### 第三层：InnoDB `dict_index_t::type` 的位标志
+
+`storage/innobase/include/dict0mem.h:91-116`（**逐字完整**）：
+
+```c
+/** Type flags of an index: OR'ing of the flags is allowed to define a
+combination of types */
+/** @{ */
+/** clustered index; for other than  auto-generated clustered indexes, also
+ DICT_UNIQUE will be set */
+constexpr uint32_t DICT_CLUSTERED = 1;
+/** unique index */
+constexpr uint32_t DICT_UNIQUE = 2;
+/** insert buffer tree */
+constexpr uint32_t DICT_IBUF = 8;
+/** bit to store the corrupted flag  in SYS_INDEXES.TYPE */
+constexpr uint32_t DICT_CORRUPT = 16;
+/** FTS index; can't be combined with the other flags */
+constexpr uint32_t DICT_FTS = 32;
+/** SPATIAL index; can't be combined with the other flags */
+constexpr uint32_t DICT_SPATIAL = 64;
+/** Index on Virtual column */
+constexpr uint32_t DICT_VIRTUAL = 128;
+/* Tablespace dictionary Index. Set only in in-memory index structure. */
+constexpr uint32_t DICT_SDI = 256;
+/** Multi-value index */
+constexpr uint32_t DICT_MULTI_VALUE = 512;
+
+/** number of bits used for SYS_INDEXES.TYPE */
+constexpr uint32_t DICT_IT_BITS = 10;
+/** @} */
+```
+
+成员声明（`:1091-1092`）：
+
+```c
+  /** index type (DICT_CLUSTERED, DICT_UNIQUE, DICT_IBUF, DICT_CORRUPT) */
+  unsigned type : DICT_IT_BITS;
+```
+
+/* 【注】★ 三个要点：
+   ① **位标志，可 OR**——`DICT_CLUSTERED | DICT_UNIQUE` 是常态（自建主键）；
+   ② `DICT_FTS` 与 `DICT_SPATIAL` 的注释明说 **"can't be combined with the other flags"**；
+   ③ **数值 4 空缺**——★ `DICT_UNIVERSAL` / `DICT_OBSOLETE` 在本树**都不存在**（历史遗留位）。
+   ④ 位域只有 **10 bit**（`DICT_IT_BITS`），所以最多再扩到 512。 */
+
+判定函数分散两处（`dict0mem.h:1325-1348` + `dict0dict.ic:107-171`）：
+
+```c
+  /* Check whether the index is the clustered index
+  @return nonzero for clustered index, zero for other indexes */
+
+  bool is_clustered() const {
+    ut_ad(magic_n == DICT_INDEX_MAGIC_N);
+
+    return (type & DICT_CLUSTERED);
+  }
+
+  /** Check whether the index is the multi-value index
+  @return nonzero for multi-value index, zero for other indexes */
+  bool is_multi_value() const {
+    ut_ad(magic_n == DICT_INDEX_MAGIC_N);
+
+    return (type & DICT_MULTI_VALUE);
+  }
+```
+
+```c
+/** Check if index is auto-generated clustered index.
+@return true if index is auto-generated clustered index. */
+static inline bool dict_index_is_auto_gen_clust(const dict_index_t *index) {
+  return (index->type == DICT_CLUSTERED);
+}
+
+/** Check whether the index is unique.
+ @return nonzero for unique index, zero for other indexes */
+static inline ulint dict_index_is_unique(
+    const dict_index_t *index) /*!< in: index */
+{
+  return (index->type & DICT_UNIQUE);
+}
+
+/** Check whether the index is a Spatial Index.
+ @return        nonzero for Spatial Index, zero for other indexes */
+static inline ulint dict_index_is_spatial(
+    const dict_index_t *index) /*!< in: index */
+{
+  return (index->type & DICT_SPATIAL);
+}
+
+/** Check whether the index is the insert buffer tree.
+ @return nonzero for insert buffer, zero for other indexes */
+static inline ulint dict_index_is_ibuf(
+    const dict_index_t *index) /*!< in: index */
+{
+  return (index->type & DICT_IBUF);
+}
+```
+
+/* 【注】★ `dict_index_is_auto_gen_clust()` 用的是 **`type == DICT_CLUSTERED`（等值）**，
+   而不是 `&`——因为自建主键是 `DICT_CLUSTERED | DICT_UNIQUE`，
+   只有**自动生成的**隐藏聚簇索引才是"裸 `DICT_CLUSTERED`"。这个细节是区分二者的唯一判据。
+   另：`dict_index_is_clust` / `dict_index_is_fts` **不存在** → 真名 `is_clustered()` / `type & DICT_FTS`。 */
+
+#### 页类型与索引类型的对应
+
+`storage/innobase/include/fil0fil.h:1207-1215`——**索引页用的是 17853~17855 这组大数**：
+
+```c
+/** File page types (values of FIL_PAGE_TYPE) @{ */
+/** B-tree node */
+constexpr page_type_t FIL_PAGE_INDEX = 17855;
+
+/** R-tree node */
+constexpr page_type_t FIL_PAGE_RTREE = 17854;
+
+/** Tablespace SDI Index page */
+constexpr page_type_t FIL_PAGE_SDI = 17853;
+```
+
+判定（`fil0fil.h:1313-1317`）：
+
+```c
+/** Check whether the page type is index (Btree or Rtree or SDI) type */
+inline bool fil_page_type_is_index(page_type_t page_type) {
+  return page_type == FIL_PAGE_INDEX || page_type == FIL_PAGE_SDI ||
+         page_type == FIL_PAGE_RTREE;
+}
+```
+
+/* 【注】★ 为什么索引页的数值这么怪（17855）而其它页从 0 开始（UNDO_LOG=2、INODE=3…）？
+   因为早期页类型字段曾被写入"垃圾值"，索引页用大数可以**与垃圾值区分开**——
+   见 `FIL_PAGE_TYPE_UNKNOWN = 13` 的注释："garbage in FIL_PAGE_TYPE is replaced
+   with this value when flushing pages"。 */
+
+#### ★ 两层对接：真正的"翻译"在这里
+
+★ `ha_innobase::index_type()` **不存在**（基类虚函数在 8.0 已移除）。InnoDB 侧声明默认算法与接受范围（`ha_innodb.h:98-109`）：
+
+```c
+  enum ha_key_alg get_default_index_algorithm() const override {
+    return HA_KEY_ALG_BTREE;
+  }
+
+  /** Check if SE supports specific key algorithm. */
+  bool is_index_algorithm_supported(enum ha_key_alg key_alg) const override {
+    /* This method is never used for FULLTEXT or SPATIAL keys.
+    We rely on handler::ha_table_flags() to check if such keys
+    are supported. */
+    assert(key_alg != HA_KEY_ALG_FULLTEXT && key_alg != HA_KEY_ALG_RTREE);
+    return key_alg == HA_KEY_ALG_BTREE;
+  }
+```
+
+/* 【注】★ 那条注释很关键：**FULLTEXT / SPATIAL 不走 `is_index_algorithm_supported()`**，
+   它们的能力检查是 `ha_table_flags()` 里的 `HA_CAN_FULLTEXT` / `HA_CAN_RTREEKEYS` / `HA_CAN_GEOMETRY`。
+   这两类索引在 SQL 层走的是另一条判据链。 */
+
+**SQL `KEY::flags` → InnoDB `dict_index_t::type`** 的翻译（`storage/innobase/dict/dict0dd.cc:2953-2985`）：
+
+```c
+  if (key.flags & HA_SPATIAL) {
+    ut_ad(!table->is_intrinsic());
+    type = DICT_SPATIAL;
+    ut_ad(n_fields == 1);
+  } else if (key.flags & HA_FULLTEXT) {
+    ut_ad(!table->is_intrinsic());
+    type = DICT_FTS;
+    n_uniq = 0;
+  } else if (key_num == form->primary_key) {
+    ut_ad(key.flags & HA_NOSAME);
+    ut_ad(n_uniq > 0);
+    type = DICT_CLUSTERED | DICT_UNIQUE;
+  } else {
+    type = (key.flags & HA_NOSAME) ? DICT_UNIQUE : 0;
+  }
+
+  ut_ad(!!(type & DICT_FTS) == (n_uniq == 0));
+
+  dict_index_t *index =
+      dict_mem_index_create(table->name.m_name, key.name, 0, type, n_fields);
+```
+
+/* 【注】★ 四条分支的顺序就是优先级：**SPATIAL > FULLTEXT > 主键 > 普通二级**。
+   且 `DICT_FTS` 的 `n_uniq = 0`——全文索引没有"唯一"概念，这也是 `ut_ad` 断言的内容。
+   虚拟列/多值位在同函数后面追加（`dict0dd.cc:3006-3015`：`index->type |= DICT_VIRTUAL;` / `|= DICT_MULTI_VALUE;`）。 */
+
+per-index 能力（`ha_innodb.cc:6361-6370`）——**FULLTEXT 索引直接返回 0**：
+
+```c
+ulong ha_innobase::index_flags(uint key, uint, bool) const {
+  if (table_share->key_info[key].algorithm == HA_KEY_ALG_FULLTEXT) {
+    return (0);
+  }
+
+  ulong flags = HA_READ_NEXT | HA_READ_PREV | HA_READ_ORDER | HA_READ_RANGE |
+                HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN;
+```
+
+hton 级（`ha_innodb.cc:5173-5177`）——注意**这里没有索引类型相关的 flag**：
+
+```c
+  innobase_hton->flags = HTON_SUPPORTS_EXTENDED_KEYS |
+                         HTON_SUPPORTS_FOREIGN_KEYS | HTON_SUPPORTS_ATOMIC_DDL |
+                         HTON_CAN_RECREATE | HTON_SUPPORTS_SECONDARY_ENGINE |
+                         HTON_SUPPORTS_TABLE_ENCRYPTION |
+                         HTON_SUPPORTS_GENERATED_INVISIBLE_PK;
+```
+
 ### B-tree 族：主结构与三种基础类型
 
 #### 聚簇索引（主键 / IOT）
@@ -349,6 +843,248 @@ return (innodb_change_buffering != IBUF_USE_NONE && ibuf->max_size != 0 &&
 语义原因：INSERT 必须**先确认不存在相同键**，缓存而不读页就无法查重；DELETE-MARK/PURGE 本来就要定位已存在的记录，缓存只是延迟 I/O，不破坏约束。
 
 ---
+
+### ★ 建树：`btr_create()` 一个函数建 B-tree 和 R-tree
+
+★ `btr0create.cc` / `btr0page.cc` **这两个文件在本树不存在**。真身分别在 `btr/btr0btr.cc` 与 `page/page0page.cc`。
+
+函数头注释（`storage/innobase/include/btr0btr.h:270-279`）：
+
+```c
+/** Create the root node for a new index tree.
+@param[in]      type                    Type of the index
+@param[in]      space                   Space where created
+@param[in]      index_id                Index id
+@param[in]      index                   Index tree
+@param[in,out]  mtr                     Mini-transaction
+@return page number of the created root
+@retval FIL_NULL if did not succeed */
+ulint btr_create(ulint type, space_id_t space, space_index_t index_id,
+                 dict_index_t *index, mtr_t *mtr);
+```
+
+**页类型在这里决定**（`storage/innobase/btr/btr0btr.cc:832-952`，节选关键段）：
+
+```c
+  uint16_t page_create_type;
+  if (dict_index_is_spatial(index)) {
+    page_create_type = FIL_PAGE_RTREE;
+  } else if (dict_index_is_sdi(index)) {
+    page_create_type = FIL_PAGE_SDI;
+  } else {
+    page_create_type = FIL_PAGE_INDEX;
+  }
+
+  /* Create a new index page on the allocated segment page */
+  page_zip = buf_block_get_page_zip(block);
+
+  if (page_zip) {
+    page = page_create_zip(block, index, 0, 0, mtr, page_create_type);
+  } else {
+    page = page_create(block, mtr, dict_table_is_comp(index->table),
+                       page_create_type);
+    /* Set the level of the new index page */
+    btr_page_set_level(page, nullptr, 0, mtr);
+  }
+
+  /* Set the index id of the page */
+  btr_page_set_index_id(page, page_zip, index_id, mtr);
+
+  /* Set the next node and previous node fields */
+  btr_page_set_next(page, page_zip, FIL_NULL, mtr);
+  btr_page_set_prev(page, page_zip, FIL_NULL, mtr);
+  ...
+  /* We reset the free bits for the page to allow creation of several
+  trees in the same mtr, otherwise the latch on a bitmap page would
+  prevent it because of the latching order. ... */
+  if (!(type & DICT_CLUSTERED) && !index->table->is_temporary()) {
+    ibuf_reset_free_bits(block);
+  }
+
+  /* In the following assertion we test that two records of maximum
+  allowed size fit on the root page: this fact is needed to ensure
+  correctness of split algorithms */
+
+  ut_ad(page_get_max_insert_size(page, 2) > 2 * BTR_PAGE_MAX_REC_SIZE);
+```
+
+/* 【注】★ 这解释了"为什么 R-tree 也走 `btr_create()`"：整个函数**只有页类型那三行分支**，
+   其余（建两个 segment、初始化 root page、设 `PAGE_LEVEL=0`、写 `PAGE_INDEX_ID`、清兄弟指针）
+   对 B-tree 与 R-tree **完全相同**。
+   ★ 末尾那条 `ut_ad` 是分裂算法正确性的前提断言：**根页必须能放下两条最大记录**，否则分裂无从谈起。
+   ★ 还有一处 ibuf 相关：`!(type & DICT_CLUSTERED)` 才 `ibuf_reset_free_bits()`——聚簇索引不进 change buffer。 */
+
+真正落盘的是 `page_create_low()`（`storage/innobase/page/page0page.cc:304-355`），
+`page_create()` 本身只是"写 redo + 转发"：
+
+```c
+/** Create an uncompressed B-tree or R-tree or SDI index page.
+@return pointer to the page */
+page_t *page_create(buf_block_t *block, mtr_t *mtr, ulint comp,
+                    page_type_t page_type) {
+  page_create_write_log(buf_block_get_frame(block), mtr, comp, page_type);
+  return (page_create_low(block, comp, page_type));
+}
+```
+
+```c
+/** The index page creation function.
+@return pointer to the page */
+static page_t *page_create_low(buf_block_t *block, ulint comp,
+                               page_type_t page_type) {
+  page_t *page;
+  ...
+  ut_ad(page_type == FIL_PAGE_INDEX || page_type == FIL_PAGE_RTREE ||
+        page_type == FIL_PAGE_SDI);
+
+  fil_page_set_type(page, page_type);
+
+  memset(page + PAGE_HEADER, 0, PAGE_HEADER_PRIV_END);
+  page[PAGE_HEADER + PAGE_N_DIR_SLOTS + 1] = 2;
+  page[PAGE_HEADER + PAGE_DIRECTION + 1] = PAGE_NO_DIRECTION;
+
+  if (comp) {
+    ... /* PAGE_N_HEAP=0x80(compact 标记)、PAGE_HEAP_NO_USER_LOW、
+           memcpy(infimum_supremum_compact)、目录槽 SUPREMUM/INFIMUM */
+  } else {
+    ... /* redundant 版 infimum/supremum */
+  }
+
+  return (page);
+}
+```
+
+/* 【注】★ 页类型的 redo 也分流（`page0page.cc:260-279`）：
+   `FIL_PAGE_INDEX`→`MLOG_COMP_PAGE_CREATE`、`FIL_PAGE_RTREE`→`MLOG_COMP_PAGE_CREATE_RTREE`、
+   `FIL_PAGE_SDI`→`MLOG_COMP_PAGE_CREATE_SDI`。**R-tree 和 SDI 有专属的建页 redo 类型**——
+   这一点和 LOB 正好相反（LOB 没有专属 redo 类型）。 */
+
+### 索引内存对象的创建：`dict_mem_index_create()`
+
+★ `dict0mem.cc` **不存在**，真身在 **`storage/innobase/dict/mem.cc:277-319`**：
+
+```c
+/** Creates an index memory object.
+ @return own: index object */
+dict_index_t *dict_mem_index_create(
+    const char *table_name, /*!< in: table name */
+    const char *index_name, /*!< in: index name */
+    ulint space,            /*!< in: space where the index tree is
+                            placed, ignored if the index is of
+                            the clustered type */
+    ulint type,             /*!< in: DICT_UNIQUE,
+                            DICT_CLUSTERED, ... ORed */
+    ulint n_fields)         /*!< in: number of fields */
+{
+  dict_index_t *index;
+  mem_heap_t *heap;
+
+  ut_ad(table_name && index_name);
+
+  heap = mem_heap_create(DICT_HEAP_SIZE, UT_LOCATION_HERE);
+
+  index = static_cast<dict_index_t *>(mem_heap_zalloc(heap, sizeof(*index)));
+
+  new (&index->fields_array)(decltype(index->fields_array))();
+  dict_mem_fill_index_struct(index, heap, table_name, index_name, space, type,
+                             n_fields);
+
+  dict_index_zip_pad_mutex_create_lazy(index);
+
+  if (type & DICT_SPATIAL) {
+    mutex_create(LATCH_ID_RTR_SSN_MUTEX, &index->rtr_ssn.mutex);
+    index->rtr_track = static_cast<rtr_info_track_t *>(
+        mem_heap_alloc(heap, sizeof(*index->rtr_track)));
+    mutex_create(LATCH_ID_RTR_ACTIVE_MUTEX,
+                 &index->rtr_track->rtr_active_mutex);
+    index->rtr_track->rtr_active =
+        ut::new_withkey<rtr_info_active>(UT_NEW_THIS_FILE_PSI_KEY);
+  }
+
+  return (index);
+}
+```
+
+/* 【注】★ 空间索引在这里有**专属初始化**：额外的 `rtr_ssn.mutex`（SSN = split sequence number）
+   与 `rtr_track->rtr_active_mutex`（活跃查询跟踪）。这是 SPATIAL 索引独有的两套锁——
+   因为 R-tree 的查询需要跟踪"哪些页已被分裂过"。 */
+
+### 进 dictionary cache：四种索引的分水岭
+
+`dict_index_add_to_cache()`（`dict0dict.cc:2321-2335`）只是一层转发：
+
+```c
+dberr_t dict_index_add_to_cache(dict_table_t *table, dict_index_t *index,
+                                page_no_t page_no, bool strict) {
+  ut_ad(!dict_sys_mutex_own());
+  return (
+      dict_index_add_to_cache_w_vcol(table, index, nullptr, page_no, strict));
+}
+```
+
+真正实体里的三路分派（`storage/innobase/dict/dict0dict.cc:2435-2478`）：
+
+```c
+  if (index->type == DICT_FTS) {
+    new_index = dict_index_build_internal_fts(table, index);
+  } else if (index->is_clustered()) {
+    new_index = dict_index_build_internal_clust(table, index);
+  } else {
+    new_index = dict_index_build_internal_non_clust(table, index);
+  }
+
+  /* Set the n_fields value in new_index to the actual defined
+  number of fields in the cache internal representation */
+
+  new_index->n_fields = new_index->n_def;
+```
+
+/* 【注】★ 这三行是 **FTS / 聚簇 / 二级（含 SPATIAL、虚拟列、多值）** 的分水岭。
+   注意 SPATIAL **不走** `build_internal_fts`——它走 `build_internal_non_clust()`，
+   因为空间索引本质上是"带 MBR 的二级索引"。 */
+
+真正建树的位置（`storage/innobase/dict/dict0crea.cc:390-452`）——**FTS 明确不建 B-tree**：
+
+```c
+dberr_t dict_create_index_tree_in_mem(dict_index_t *index, trx_t *trx) {
+  mtr_t mtr;
+  ulint page_no = FIL_NULL;
+
+  ut_ad(!dict_sys_mutex_own());
+  ...
+  if (index->type == DICT_FTS) {
+    /* FTS index does not need an index tree */
+    return (DB_SUCCESS);
+  }
+
+  const bool missing =
+      index->table->ibd_file_missing || dict_table_is_discarded(index->table);
+
+  if (missing) {
+    index->page = FIL_NULL;
+    index->trx_id = trx->id;
+
+    return (DB_SUCCESS);
+  }
+
+  mtr_start(&mtr);
+
+  if (index->table->is_temporary()) {
+    mtr_set_log_mode(&mtr, MTR_LOG_NO_REDO);
+  }
+
+  dberr_t err = DB_SUCCESS;
+
+  page_no = btr_create(index->type, index->space, index->id, index, &mtr);
+
+  index->page = page_no;
+  index->trx_id = trx->id;
+
+  mtr_commit(&mtr);
+```
+
+/* 【注】★ 一句 `/* FTS index does not need an index tree */` 点破了全文索引的本质：
+   **FTS 索引在聚簇索引上没有任何"树"**——它的全部内容在 6 张辅助表里（见下节）。 */
 
 ### B-tree 变体：列级修饰带来的类型
 
@@ -579,6 +1315,477 @@ R-tree 核心函数（`gis0rtree.cc` / `gis0rtree.ic`）：`rtr_page_cal_mbr`（
 
 ---
 
+### ★ FTS：一个索引 = 6 张倒排分区表 + 5 张公共表
+
+★ `fts0create.cc` **不存在**。真身在 `storage/innobase/fts/fts0fts.cc`。函数头注释里就是 schema：
+
+```c
+/** Creates the column specific ancillary tables needed for supporting an
+FTS index on the given table. row_mysql_lock_data_dictionary must have
+been called before this.
+
+All FTS AUX Index tables have the following schema.
+CREATE TABLE $FTS_PREFIX_INDEX_[1-6](
+        word            VARCHAR(FTS_MAX_WORD_LEN),
+        first_doc_id    INT NOT NULL,
+        last_doc_id     UNSIGNED NOT NULL,
+        doc_count       UNSIGNED INT NOT NULL,
+        ilist           VARBINARY NOT NULL,
+        UNIQUE CLUSTERED INDEX ON (word, first_doc_id))
+@return DB_SUCCESS or error code */
+dberr_t fts_create_index_tables(trx_t *trx, dict_index_t *index) {
+```
+
+建 6 张表的循环（`fts0fts.cc:2262-2309`）：
+
+```c
+dberr_t fts_create_index_tables_low(trx_t *trx, dict_index_t *index,
+                                    const char *table_name,
+                                    table_id_t table_id) {
+  ...
+  fts_table.type = FTS_INDEX_TABLE;
+  fts_table.index_id = index->id;
+  fts_table.table_id = table_id;
+  fts_table.parent = table_name;
+  fts_table.table = index->table;
+
+  for (i = 0; i < FTS_NUM_AUX_INDEX && error == DB_SUCCESS; ++i) {
+    dict_table_t *new_table;
+
+    /* Create the FTS auxiliary tables that are specific
+    to an FTS index. We need to preserve the table_id %s
+    which fts_parse_sql() will fill in for us. */
+    fts_table.suffix = fts_get_suffix(i);
+
+    new_table = fts_create_one_index_table(trx, index, &fts_table, heap);
+
+    if (new_table == nullptr) {
+      error = DB_FAIL;
+      break;
+    }
+    ...
+  }
+```
+
+**6 张分区表按 word 首字符区间切分**（`fts0fts.cc:126-158`）：
+
+```c
+/** FTS auxiliary table prefix that are common to all FT indexes.*/
+const char *FTS_PREFIX = "fts_";
+
+/** FTS auxiliary table prefix that are common to all FT indexes.*/
+const char *FTS_PREFIX_5_7 = "FTS_";
+
+/** FTS auxiliary table suffixes that are common to all FT indexes. */
+const char *fts_common_tables[] = {"being_deleted", "being_deleted_cache",
+                                   "config",        "deleted",
+                                   "deleted_cache", nullptr};
+
+const char *FTS_SUFFIX_BEING_DELETED = fts_common_tables[0];
+const char *FTS_SUFFIX_BEING_DELETED_CACHE = fts_common_tables[1];
+const char *FTS_SUFFIX_CONFIG = fts_common_tables[2];
+const char *FTS_SUFFIX_DELETED = fts_common_tables[3];
+const char *FTS_SUFFIX_DELETED_CACHE = fts_common_tables[4];
+...
+/** FTS auxiliary INDEX split intervals. */
+const fts_index_selector_t fts_index_selector[] = {
+    {9, "index_1"},  {65, "index_2"}, {70, "index_3"}, {75, "index_4"},
+    {80, "index_5"}, {85, "index_6"}, {0, nullptr}};
+```
+
+数量与列长常量（`storage/innobase/include/fts0fts.h:102-140`）：
+
+```c
+/** The number of FTS index partitions for a fulltext index. */
+constexpr size_t FTS_NUM_AUX_INDEX = 6;
+
+/** The number of FTS AUX common table for a fulltext index. */
+constexpr size_t FTS_NUM_AUX_COMMON = 5;
+...
+/** Number of columns in FTS AUX Tables */
+#define FTS_DELETED_TABLE_NUM_COLS 1
+#define FTS_CONFIG_TABLE_NUM_COLS 2
+#define FTS_AUX_INDEX_TABLE_NUM_COLS 5
+
+/** DELETED_TABLE(doc_id BIGINT UNSIGNED) */
+#define FTS_DELETED_TABLE_COL_LEN 8
+/** CONFIG_TABLE(key CHAR(50), value CHAR(200)) */
+#define FTS_CONFIG_TABLE_KEY_COL_LEN 50
+#define FTS_CONFIG_TABLE_VALUE_COL_LEN 200
+
+#define FTS_INDEX_WORD_LEN FTS_MAX_WORD_LEN
+#define FTS_INDEX_FIRST_DOC_ID_LEN 8
+#define FTS_INDEX_LAST_DOC_ID_LEN 8
+#define FTS_INDEX_DOC_COUNT_LEN 4
+/* BLOB COLUMN, 0 means VARIABLE SIZE */
+#define FTS_INDEX_ILIST_LEN 0
+```
+
+/* 【注】① ★ 只有 `FTS_NUM_AUX_INDEX = 6` 与 `FTS_NUM_AUX_COMMON = 5` 两个真名，
+   **没有** `FTS_*_INDEX_1..6` 这种宏；② 分区边界 9/65/70/75/80/85 是 word 首字符的
+   ASCII 值区间（9=tab 以下、65='A'…）——**这是按字符范围分片，不是 hash**；
+   ③ 5 张公共表是 `being_deleted` / `being_deleted_cache` / `config` / `deleted` /
+   `deleted_cache`，其中 `deleted*` 存"已删但未清的 doc_id"（逻辑删除），
+   `being_deleted*` 存"正在清理的"，`config` 存 `FTS_LAST_OPTIMIZED_WORD` 等状态。 */
+
+单张表的列定义现场（`fts0fts.cc:1972-2038`）：
+
+```c
+  dict_mem_table_add_col(
+      new_table, heap, "word",
+      charset == &my_charset_latin1 ? DATA_VARCHAR : DATA_VARMYSQL,
+      field->col->prtype, FTS_INDEX_WORD_LEN, true);
+
+  dict_mem_table_add_col(new_table, heap, "first_doc_id", DATA_INT,
+                         DATA_NOT_NULL | DATA_UNSIGNED,
+                         FTS_INDEX_FIRST_DOC_ID_LEN, true);
+
+  dict_mem_table_add_col(new_table, heap, "last_doc_id", DATA_INT,
+                         DATA_NOT_NULL | DATA_UNSIGNED,
+                         FTS_INDEX_LAST_DOC_ID_LEN, true);
+
+  dict_mem_table_add_col(new_table, heap, "doc_count", DATA_INT,
+                         DATA_NOT_NULL | DATA_UNSIGNED, FTS_INDEX_DOC_COUNT_LEN,
+                         true);
+
+  /* The precise type calculation is as follows:
+  least significant byte: MySQL type code (not applicable for sys cols)
+  second least : DATA_NOT_NULL | DATA_BINARY_TYPE
+  third least  : the MySQL charset-collation code (DATA_MTYPE_MAX) */
+
+  dict_mem_table_add_col(new_table, heap, "ilist", DATA_BLOB,
+                         (DATA_MTYPE_MAX << 16) | DATA_UNSIGNED | DATA_NOT_NULL,
+                         FTS_INDEX_ILIST_LEN, true);
+```
+
+/* 【注】★ `ilist` 是 `DATA_BLOB`——**倒排列表就是一段变长二进制**（doc_id + position 的
+   增量编码，见 `fts_cache_node_add_positions()`）。所以"倒排索引"在 InnoDB 里
+   **不是一棵树，而是一张表的 BLOB 列**。 */
+
+#### `FTS_DOC_ID`：8 字节隐藏列 + 隐藏唯一索引
+
+```c
+/** "NULL" value of a document id. */
+#define FTS_NULL_DOC_ID 0
+
+/** FTS hidden column that is used to map to and from the row */
+#define FTS_DOC_ID_COL_NAME "FTS_DOC_ID"
+
+/** The name of the index created by FTS */
+#define FTS_DOC_ID_INDEX_NAME "FTS_DOC_ID_INDEX"
+
+#define FTS_DOC_ID_INDEX_NAME_LEN 16
+
+/** Doc ID is a 8 byte value */
+#define FTS_DOC_ID_LEN 8
+```
+
+自动创建的现场（`storage/innobase/dict/dict0dd.cc:3299-3313`）：
+
+```c
+      case FTS_NOT_EXIST_DOC_ID_INDEX:
+        dict_index_t *doc_id_index;
+        doc_id_index = dict_mem_index_create(
+            m_table->name.m_name, FTS_DOC_ID_INDEX_NAME, 0, DICT_UNIQUE, 1);
+        doc_id_index->add_field(FTS_DOC_ID_COL_NAME, 0, true);
+
+        dberr_t new_err = dict_index_add_to_cache(m_table, doc_id_index,
+                                                  doc_id_index->page, false);
+        ...
+        doc_id_index = UT_LIST_GET_LAST(m_table->indexes);
+        doc_id_index->hidden = true;
+```
+
+/* 【注】★ 这里 `type` 是**裸 `DICT_UNIQUE`**（没有 `DICT_CLUSTERED`），且最后标 `hidden = true`。
+   所以 `FTS_DOC_ID_INDEX` 是一张**隐藏的二级唯一索引**——这也是为什么显式建
+   `FTS_DOC_ID` 主键能省掉它。 */
+
+#### 分词与写入
+
+```c
+/** Tokenize a document.
+@param[in,out]  doc     document to tokenize
+@param[out]     result  tokenization result
+@param[in]      parser  pluggable parser */
+static void fts_tokenize_document(fts_doc_t *doc, fts_doc_t *result,
+                                  st_mysql_ftparser *parser) {
+  ut_a(!doc->tokens);
+  ut_a(doc->charset);
+
+  doc->tokens = rbt_create_arg_cmp(sizeof(fts_token_t), innobase_fts_text_cmp,
+                                   doc->charset);
+
+  if (parser != nullptr) {
+    fts_tokenize_param_t fts_param;
+
+    fts_param.result_doc = (result != nullptr) ? result : doc;
+    fts_param.add_pos = 0;
+
+    fts_tokenize_by_parser(doc, parser, &fts_param);
+  } else {
+    ulint inc;
+
+    for (ulint i = 0; i < doc->text.f_len; i += inc) {
+      inc = fts_process_token(doc, result, i, 0);
+      ut_a(inc > 0);
+    }
+  }
+}
+```
+
+/* 【注】★ 两条分支：内建分词是 `fts_process_token()` 逐字符切；
+   装了 ngram / MeCab 等插件 parser 时走 `fts_tokenize_by_parser()`。 */
+
+写入路径：先按 `FTS_DOC_ID` 定位 → 分词 → 进内存 cache → 超阈值 sync：
+
+```c
+      fts_cache_add_doc(table->fts->cache, get_doc->index_cache, doc_id,
+                        doc.tokens);
+      ...
+      if (cache->total_size > fts_max_cache_size / 5 || fts_need_sync) {
+        fts_sync(cache->sync, true, false, false);
+      }
+```
+
+/* 【注】★ 阈值是 `fts_max_cache_size / 5`，不是整个 cache 满才刷——
+   留 4/5 余量避免写入尖峰打满。 */
+
+#### 优化：合并同一 word 的多段 ilist
+
+```c
+/** Run OPTIMIZE on the given FTS index. Note: this can take a very long
+ time (hours).
+ @return DB_SUCCESS if all OK */
+[[nodiscard]] static dberr_t fts_optimize_index(
+    fts_optimize_t *optim, /*!< in: optimize instance */
+    dict_index_t *index)   /*!< in: table with one FTS index */
+{
+  ...
+  /* We need to read the last word optimized so that we start from
+  the next word. */
+  ...
+  error = fts_optimize_index_read_words(optim, index, &word);
+  ...
+    /* Read the first word to optimize from the Zip buffer. */
+    if (!fts_zip_read_word(optim->zip, &word)) {
+      optim->done = true;
+    } else {
+      fts_optimize_words(optim, index, &word);
+    }
+  ...
+```
+
+/* 【注】★ "take a very long time (hours)" 是上游自己的警告。机制是**按 word 分批**
+   （批次大小 = `innodb_ft_num_word_optimize`，默认 2000）读 word → 合并该 word 的
+   多段 ilist → 写回，并在 `config` 表里记 `FTS_LAST_OPTIMIZED_WORD` 以支持续跑。 */
+
+### ★ SPATIAL：R-tree 存的是 MBR，不是键值
+
+★ `rtr_create()` **不存在**（全仓 6 处命中全是另一个符号 `rtr_create_rtr_info()`，
+它只是建一次查询的运行时上下文，**不建树**）。**R-tree 的根页就是 `btr_create()` 建的**
+（见上文 `dict_index_is_spatial(index) → FIL_PAGE_RTREE`）。
+
+MBR 结构体（`sql/gis/rtree_support.h:39-49`——注意在 **`sql/gis/`**，不在 InnoDB）：
+
+```c
+/// In memory representation of a minimum bounding rectangle
+typedef struct rtr_mbr {
+  /// minimum on x
+  double xmin;
+  /// maximum on x
+  double xmax;
+  /// minimum on y
+  double ymin;
+  /// maximum on y
+  double ymax;
+} rtr_mbr_t;
+```
+
+**MBR 就是记录的第 0 个字段**（`storage/innobase/include/gis0rtree.ic:34-91`）——这段是"R-tree 节点存 MBR"的硬证据：
+
+```c
+/** Sets the child node mbr in a node pointer. */
+static inline void rtr_page_cal_mbr(
+    const dict_index_t *index, /*!< in: index */
+    const buf_block_t *block,  /*!< in: buffer block */
+    rtr_mbr_t *rtr_mbr,        /*!< out: MBR encapsulates the page */
+    mem_heap_t *heap)          /*!< in: heap for the memory
+                               allocation */
+{
+  ...
+  rtr_mbr->xmin = DBL_MAX;
+  rtr_mbr->ymin = DBL_MAX;
+  rtr_mbr->xmax = -DBL_MAX;
+  rtr_mbr->ymax = -DBL_MAX;
+
+  mbr = reinterpret_cast<double *>(rtr_mbr);
+  ...
+  do {
+    /* The mbr address is in the first field. */
+    field = rec_get_nth_field(index, rec, offsets, 0, &len);
+
+    ut_ad(len == DATA_MBR_LEN);
+    inc = 0;
+    for (uint i = 0; i < SPDIMS; i++) {
+      bmin = mach_double_read(field + inc);
+      bmax = mach_double_read(field + inc + sizeof(double));
+
+      amin = mbr + i * SPDIMS;
+      amax = mbr + i * SPDIMS + 1;
+
+      if (*amin > bmin) *amin = bmin;
+      if (*amax < bmax) *amax = bmax;
+
+      inc += 2 * sizeof(double);
+    }
+
+    rec = page_rec_get_next(rec);
+    ...
+  } while (!page_rec_is_supremum(rec));
+}
+```
+
+/* 【注】★ `rec_get_nth_field(rec, offsets, 0)` ——**第 0 个字段**，且 `len == DATA_MBR_LEN`
+   （= 4 个 double = 32 字节）。父节点里"指向子页的记录"存的就是子页的 MBR，
+   通过遍历子页所有记录取 min/max 累出来。 */
+
+比较函数真名 `mbr_equal_cmp()`（不是 `mbr_equal()`），`sql/gis/rtree_support.cc:109-121`：
+
+```c
+bool mbr_equal_cmp(const dd::Spatial_reference_system *srs, rtr_mbr_t *a,
+                   rtr_mbr_t *b) {
+  // These points should not have initialized values at this point,
+  // which are min == DBL_MAX and max == -DBL_MAX.
+  assert(a->xmin <= a->xmax && a->ymin <= a->ymax);
+  assert(b->xmin <= b->xmax && b->ymin <= b->ymax);
+
+  bool result = false;
+  try {
+    gis::Equals equals(srs ? srs->semi_major_axis() : 0.0,
+                       srs ? srs->semi_minor_axis() : 0.0);
+    if (srs == nullptr || srs->is_cartesian()) {
+      gis::Cartesian_box a_box(gis::Cartesian_point(a->xmin, a->ymin),
+      ...
+```
+
+/* 【注】★ 比较要带 **SRS**（空间参考系）——笛卡尔与地理坐标系的面积/相等判定**不是同一套公式**。 */
+
+#### 分裂：按"面积扩大最小"，不是按键值中点
+
+★ 真名 `rtr_page_split_and_insert()`（`storage/innobase/gis/gis0rtree.cc:877-959`），
+由 B-tree 分裂入口分流过来（`btr0btr.cc:1629`、`:2318`）。判据在 `gis/gis0geo.cc`：
+
+```c
+/** Select two nodes to collect group upon */
+static void pick_seeds(
+    rtr_split_node_t *node,                  /*!< in: split nodes. */
+    int n_entries,                           /*!< in: entries number. */
+    rtr_split_node_t **seed_a,               /*!< out: seed 1. */
+    rtr_split_node_t **seed_b,               /*!< out: seed 2. */
+    int n_dim,                               /*!< in: dimensions. */
+    const dd::Spatial_reference_system *srs) /*!< in: SRS of R-tree */
+{
+  ...
+  double max_d = -DBL_MAX;
+  double d;
+
+  *seed_a = node;
+  *seed_b = node + 1;
+
+  for (cur1 = node; cur1 < lim1; ++cur1) {
+    for (cur2 = cur1 + 1; cur2 < lim2; ++cur2) {
+      d = mbr_join_area(srs, cur1->coords, cur2->coords, n_dim) - cur1->square -
+          cur2->square;
+      if (d > max_d) {
+        max_d = d;
+        *seed_a = cur1;
+        *seed_b = cur2;
+      }
+    }
+  }
+}
+```
+
+```c
+/** Select next node and group where to add. */
+static void pick_next(
+    rtr_split_node_t *node,                  /*!< in: split nodes. */
+    ...
+    const dd::Spatial_reference_system *srs) /*!< in: SRS of R-tree */
+{
+  ...
+  for (; cur < end; ++cur) {
+    double diff;
+    double abs_diff;
+
+    if (cur->n_node != 0) {
+      continue;
+    }
+
+    diff = mbr_join_area(srs, g1, cur->coords, n_dim) -
+           mbr_join_area(srs, g2, cur->coords, n_dim);
+
+    abs_diff = fabs(diff);
+    if (abs_diff > max_diff) {
+      max_diff = abs_diff;
+
+      /* Introduce some randomness if the record
+      is identical */
+      if (diff == 0) {
+        diff = static_cast<double>(ut_rnd_gen_bool());
+      }
+
+      *n_group = 1 + (diff > 0);
+      *choice = cur;
+    }
+  }
+}
+```
+
+/* 【注】★ 三点值得记：
+   ① `pick_seeds` 挑的是**"合并后浪费面积最大"**的两个种子（`join_area - 各自面积`）——
+      让两组的 MBR 尽量不重叠；
+   ② `pick_next` 把每个剩余项放进**"面积扩大较小"**的那组；
+   ③ `diff == 0` 时**引入随机**（`ut_rnd_gen_bool()`）——注释说明是为了避免完全相同记录
+      导致的病态分裂。这是 Guttman 经典 R-tree 分裂算法的实现。 */
+
+#### 空间列状态位：`spatial_status_t`
+
+★ `SPATIAL_STATUS` 不是枚举名，真名 `spatial_status_t`（`storage/innobase/include/dict0types.h:335-359`）：
+
+```c
+/** Shift for spatial status */
+constexpr uint32_t SPATIAL_STATUS_SHIFT = 12;
+
+/** Mask to encode/decode spatial status. */
+constexpr uint32_t SPATIAL_STATUS_MASK = 3 << SPATIAL_STATUS_SHIFT;
+
+static_assert(SPATIAL_STATUS_MASK >= REC_VERSION_56_MAX_INDEX_COL_LEN,
+              "SPATIAL_STATUS_MASK < REC_VERSION_56_MAX_INDEX_COL_LEN");
+
+/** whether a col is used in spatial index or regular index
+Note: the spatial status is part of persistent undo log,
+so we should not modify the values in MySQL 5.7 */
+enum spatial_status_t {
+  /* Unknown status (undo format in 5.7.9) */
+  SPATIAL_UNKNOWN = 0,
+
+  /** Not used in gis index. */
+  SPATIAL_NONE = 1,
+
+  /** Used in both spatial index and regular index. */
+  SPATIAL_MIXED = 2,
+
+  /** Only used in spatial index. */
+  SPATIAL_ONLY = 3
+};
+```
+
+/* 【注】★ 字段上用 **2 bit** 存（`data0data.h:608` `unsigned spatial_status : 2;`）。
+   为什么需要它：**同一个 geometry 列可以同时被空间索引和普通二级索引引用**，
+   而两者的 key part 长度不同（MBR 32 字节 vs 前缀长度），undo 里必须能区分。
+   注释明确说它是 **persistent undo log 的一部分**——改值会破坏升级兼容。 */
+
 ### 元数据型
 
 #### 不可见索引与隐藏索引
@@ -637,6 +1844,74 @@ Key_map TABLE_SHARE::usable_indexes(const THD *thd) const {
 | `innodb_change_buffering` | all | Global | 影响非唯一二级索引的 INSERT 缓存（唯一索引的 INSERT 恒不缓存） |
 
 ---
+
+### FTS 系列（真名都带 `innodb_ft_` 前缀；`MYSQL_SYSVAR_*` 宏自动拼前缀故源码里写作 `ft_xxx`）
+
+`storage/innobase/handler/ha_innodb.cc:22491-22534`：
+
+```c
+static MYSQL_SYSVAR_STR(ft_aux_table, fts_internal_tbl_name,
+                        PLUGIN_VAR_NOCMDARG | PLUGIN_VAR_MEMALLOC,
+                        "FTS internal auxiliary table to be checked",
+                        innodb_internal_table_validate, nullptr, nullptr);
+
+static MYSQL_SYSVAR_ULONG(ft_cache_size, fts_max_cache_size,
+                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                          "InnoDB Fulltext search cache size in bytes", nullptr,
+                          nullptr, 8000000, 1600000, 80000000, 0);
+
+static MYSQL_SYSVAR_ULONG(
+    ft_total_cache_size, fts_max_total_cache_size,
+    PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+    "Total memory allocated for InnoDB Fulltext Search cache", nullptr, nullptr,
+    640000000, 32000000, 1600000000, 0);
+
+static MYSQL_SYSVAR_ULONG(
+    ft_result_cache_limit, fts_result_cache_limit, PLUGIN_VAR_RQCMDARG,
+    "InnoDB Fulltext search query result cache limit in bytes", nullptr,
+    nullptr, 2000000000L, 1000000L, 4294967295UL, 0);
+
+static MYSQL_SYSVAR_ULONG(ft_num_word_optimize, fts_num_word_optimize,
+                          PLUGIN_VAR_OPCMDARG,
+                          "InnoDB Fulltext search number of words to optimize "
+                          "for each optimize table call ",
+                          nullptr, nullptr, 2000, 1000, 10000, 0);
+
+static MYSQL_SYSVAR_ULONG(ft_sort_pll_degree, ddl::fts_parser_threads,
+                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                          "InnoDB Fulltext search parallel sort degree, will "
+                          "round up to nearest power of 2 number",
+                          nullptr, nullptr, 2, 1, 16, 0);
+```
+
+```c
+static MYSQL_SYSVAR_BOOL(optimize_fulltext_only, innodb_optimize_fulltext_only,
+                         PLUGIN_VAR_NOCMDARG,
+                         "Only optimize the Fulltext index of the table",
+                         nullptr, nullptr, false);
+```
+
+```c
+static MYSQL_SYSVAR_STR(ft_server_stopword_table,
+                        innobase_server_stopword_table,
+                        PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_MEMALLOC,
+                        "The user supplied stopword table name.",
+                        innodb_stopword_table_validate, nullptr, nullptr);
+```
+
+| 变量 | 默认 | 范围 / 只读 |
+|---|---|---|
+| `innodb_ft_cache_size` | 8,000,000 | 1.6M ~ 80M，**只读** |
+| `innodb_ft_total_cache_size` | 640,000,000 | 32M ~ 1.6G，**只读** |
+| `innodb_ft_result_cache_limit` | 2,000,000,000 | 1M ~ 4G-1，可动态 |
+| `innodb_ft_num_word_optimize` | 2000 | 1000 ~ 10000，可动态 |
+| `innodb_ft_sort_pll_degree` | 2 | 1 ~ 16，**只读** |
+| `innodb_optimize_fulltext_only` | OFF | 可动态 |
+
+/* 【注】① 三个 cache 相关变量都是 **`PLUGIN_VAR_READONLY`**（启动后不能改）——
+   所以 FTS cache 调优必须改配置文件重启；② `innodb_optimize_fulltext_only`
+   是唯一**不带 `ft_`** 的一个；③ 会话级还有 `innodb_ft_user_stopword_table` /
+   `innodb_ft_enable_stopword`（用 `MYSQL_THDVAR_*` 注册，`ha_innodb.cc:1098-1101`）。 */
 
 ## Misc
 

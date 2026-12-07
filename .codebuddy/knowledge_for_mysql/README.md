@@ -19,7 +19,7 @@
   │
   ▼
 ┌──────────────────────────────────────────────────┐
-│ server/query/    协议 → 解析 → 优化 → 迭代器执行  │  ← 主链，52 篇
+│ server/query/    协议 → 解析 → 优化 → 迭代器执行  │  ← 主链，49 篇
 └──────────────────┬───────────────────────────────┘
                    │ ha_rnd_next / ha_index_next
 ┌──────────────────▼───────────────────────────────┐
@@ -45,23 +45,24 @@
 
 ### server/ —— Server 层
 
-**SQL 处理主链**：见 **[query/README.md](server/query/README.md)**（45 篇 = 主链 13 篇（含 [`08_access_path.md`](server/query/08_access_path.md)）+ [`07_optimize/`](server/query/07_optimize/) 优化器 24 篇 + [`runtime/`](server/query/runtime/) 执行期专题 8 篇；主链：协议分发 → 解析 → contextualize → prepare → 优化 → AccessPath → 迭代器执行 → DML）
+**SQL 处理主链**：见 **[query/README.md](server/query/README.md)**（49 篇 = 主链 14 篇（含 [`08_access_path.md`](server/query/08_access_path.md)、[`11_parse_tree.md`](server/query/11_parse_tree.md)）+ [`07_optimize/`](server/query/07_optimize/) 优化器 24 篇 + [`runtime/`](server/query/runtime/) 执行期专题 11 篇；主链：协议分发 → 解析 → contextualize → prepare → 优化 → AccessPath → 迭代器执行 → DML）
 
 | 文件 / 目录 | 内容 |
 |---|---|
+| [field.md](server/field.md) | 列：`Field` 类继承树与类型系统、`store` ↔ `val_*` 值协议、行缓冲存储布局、与 Item/TABLE/handler/DD 的接缝 |
 | [table.md](server/table.md) | 表：DD → `TABLE_SHARE` → `TABLE` → `Table_ref` 四层表示、表缓存与通用操作 |
 | [handler.md](server/handler.md) | server ↔ 存储引擎分界面：handler/handlerton 分层 |
 | [lifecycle/](server/lifecycle/) | 服务器生命周期 3 篇：initialize / startup / shutdown |
 | [auth/](server/auth/) | 认证与授权：authentication / authorization / account_management（导航见 [`auth/README.md`](server/auth/README.md)） |
-| [replication/](server/replication/) | 复制：binlog 格式与组提交、GTID、MTS 并行复制、从库线程与 relay log、半同步 |
+| [replication/](server/replication/) | 复制：binlog 格式与组提交、GTID、MTS 并行复制、从库线程与 relay log、半同步；工具篇 [`mysqlbinlog.md`](server/replication/mysqlbinlog.md) |
 | [xa.md](server/xa.md) | 外部 XA 事务：X/Open DTP、状态机、恢复态与 GTID 分配 |
-| [stored_program.md](server/stored_program.md) | 存储程序（占位篇）：存储过程/函数/触发器/事件 |
-| [view.md](server/view.md) | 视图（占位篇）：dd::View、可更新判定、WITH CHECK OPTION |
-| [datatype/](server/datatype/) | 数据类型：json、gis |
+| [stored_program.md](server/stored_program.md) | 存储程序：存储过程/函数/触发器/事件 |
+| [view.md](server/view.md) | 视图：dd::View、可更新判定、WITH CHECK OPTION |
+| [datatype/](server/datatype/) | 数据类型：blob/text、json、gis |
 | [dd/](server/dd/) | 数据字典（两套并存）：8.0 权威 DD 与引擎侧 `dict_sys` |
 | [infra/](server/infra/) | 通用机制：dbug、pfs、vio、variables、encoding、charset、io_cache、mtr、build、reading_guide |
 | [plugin/](server/plugin/) | 插件/组件/服务框架（入口 [`architecture.md`](server/plugin/architecture.md)）+ 具体插件：clone、mysqlx、keyring、validate_password |
-| ~~[logging/](server/logging/)~~ | ⚠️ 已整体迁入 [`infra/observability/logging/`](infra/observability/logging/)（general_log / error_log / slow_log 均为观测手段） |
+| ~~logging/~~ | ⚠️ 已整体迁入 [`infra/observability/logging/`](infra/observability/logging/)（general_log / error_log / slow_log 均为观测手段） |
 
 ### [innodb/](innodb/) —— 存储引擎
 
@@ -96,6 +97,7 @@
 | [partitioning.md](feat/partitioning.md) | 分区表（全链路单篇） |
 | [fts.md](feat/fts.md) | 全文检索（全链路单篇） |
 | [auto_increment.md](feat/auto_increment.md) | 自增列（全链路单篇） |
+| [sequence_engine.md](feat/sequence_engine.md) | AliSQL Sequence Engine（**非社区特性**，源码取自 AliSQL-5.6；逻辑引擎 + 自治事务） |
 | [generated_columns.md](feat/generated_columns.md) | 生成列（全链路单篇） |
 | [ddl/](feat/ddl/) | **DDL 主题目录（9 篇）**：[ddl.md](feat/ddl/ddl.md) 主篇＝两层公共骨架（三种算法选择策略 + MDL 三段式 + DROP/TRUNCATE/RENAME + 行为速查 + 观测）；[create_table.md](feat/ddl/create_table.md) ＝ CREATE TABLE 全链路（server 编排 + 引擎侧建 .ibd / `btr_create` 建根页 / 统计置空）；[alter_table.md](feat/ddl/alter_table.md) ＝ ALTER TABLE 编排主线（★ 含 `mysql_alter_table` 剩余四段全剖析：外键 MDL 大集合 / 新表定义落地 / `mysql_inplace_alter_table` 18 步全流程 / 收尾与失败清理；三种算法各自分篇）；[atomic_ddl.md](feat/ddl/atomic_ddl.md) ＝ ★★ 原子 DDL（server 编排 + 引擎 DDL log + 崩溃恢复闭环，所有 DDL 共用的横切保障）；[copy_ddl.md](feat/ddl/copy_ddl.md)、[inplace_ddl.md](feat/ddl/inplace_ddl.md)、[instant_ddl.md](feat/ddl/instant_ddl.md) 三种算法各一篇（**每篇均写完两层**）；[ddl_engine.md](feat/ddl/ddl_engine.md) ＝ 8.0 新版 DDL 引擎与并行构建（并行不另立篇）；[online_ddl_tools.md](feat/ddl/online_ddl_tools.md) ＝ gh-ost / pt-osc 在线变更工具（外部知识） |
 | [sdi.md](feat/sdi.md) | **SDI 序列化字典信息**：紧凑 JSON + 伪装内存表；★ server 只写不读，读靠 `IMPORT`/`ibd2sdi` |
@@ -129,6 +131,15 @@
 | [mdl.md](infra/lock/transactional/mdl.md) | 事务锁 | MDL 元数据锁：锁类型、双兼容矩阵、死锁检测 |
 | [innodb_trx_lock.md](infra/lock/transactional/innodb_trx_lock.md) | 事务锁 | InnoDB 事务锁：表锁/行锁/谓词锁/AUTOINC、死锁检测 |
 | [thr_lock.md](infra/lock/transactional/thr_lock.md) | 事务锁 | server 层表锁 THR_LOCK：排序代替死锁检测 |
+| [lock_order.md](infra/lock/lock_order.md) | 锁序校验 | LOCK ORDER 工具：server 层跨层锁序图校验（`WITH_LOCK_ORDER` 构建） |
+
+**内存（memory/）**
+
+| 文件 | 内容 |
+|------|------|
+| [memory_architecture.md](infra/memory/memory_architecture.md) | 全局内存架构总览：进程内存地图与预算视角 |
+| [allocator.md](infra/memory/allocator.md) | 分配器矩阵：mem_heap / MEM_ROOT / buf_buddy / jemalloc |
+| [jemalloc.md](infra/memory/jemalloc.md) | jemalloc 与 MySQL：接入、账本、调优与 Profiling |
 
 **线程模型（threading/）**
 
@@ -159,6 +170,8 @@
 | [show_commands.md](infra/observability/show_commands.md) | **SHOW 命令族**：★ 多数改写成 SELECT；`SHOW ENGINE INNODB STATUS` 全段判读 + **`LATEST DETECTED DEADLOCK` 逐字段** + 受害者选择算法 |
 | [status_variables.md](infra/observability/status_variables.md) | **状态 / 系统变量**：三作用域（默认 SESSION）、PFS 六表、代价；★ **counter vs gauge 与采样套路**；`SET PERSIST` / `variables_info` |
 | [system_tools.md](infra/observability/system_tools.md) | **系统层 / 外部工具**：★ `THREAD_OS_ID` 桥梁；`pstack`/`pt-pmp` **会暂停进程** vs `perf`/eBPF 不暂停；代价对照与决策树 |
+| [general_log.md](infra/observability/logging/general_log.md) | 通用查询日志：记什么、`Query_logger` 与 handler 写出链路、代价 |
+| [telemetry.md](infra/observability/telemetry.md) | Telemetry（OpenTelemetry 集成）：`component_telemetry` 机制（基于 9.7.0 源码，对照 8.0.39 讲演进） |
 
 ### [index/](index/) —— 索引（横切主题）
 
@@ -183,6 +196,7 @@
 | [operations.md](index/operations.md) | 索引的生老病死与观测 |
 | [ahi.md](index/ahi.md) | 自适应哈希索引 |
 | [ibuf.md](index/ibuf.md) | change buffer（insert buffer） |
+| [gipk.md](index/gipk.md) | GIPK：生成的不可见主键（`sql_generate_invisible_primary_key`） |
 
 ### [cloud/](cloud/) —— 云环境（外部知识）
 

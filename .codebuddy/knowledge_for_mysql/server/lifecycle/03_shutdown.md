@@ -836,6 +836,177 @@ static bool set_server_shutting_down() {
 
 #### 3.2 清理顺序与依赖
 
+★ 下面这张表的依据就是 `clean_up()` 本身。先贴原文（`sql/mysqld.cc:2602-2748`，**未省略**），
+再对照表格看每一步的位置：
+
+```cpp
+static void clean_up(bool print_message) {
+  DBUG_PRINT("exit", ("clean_up"));
+
+  if (set_server_shutting_down()) return;
+
+  ha_pre_dd_shutdown();
+  dd::shutdown();
+
+  Events::deinit();
+  stop_handle_manager();
+
+  memcached_shutdown();
+
+  release_keyring_handles();
+  keyring_lockable_deinit();
+
+  /*
+    make sure that handlers finish up
+    what they have that is dependent on the binlog
+  */
+  if (print_message && (!is_help_or_validate_option() || opt_verbose))
+    LogErr(INFORMATION_LEVEL, ER_BINLOG_END);
+  ha_binlog_end(current_thd);
+
+  injector::free_instance();
+  mysql_bin_log.cleanup();
+
+  udf_load_service.deinit();
+  delete rpl_source_io_monitor;
+  rpl_source_io_monitor = nullptr;
+  delete rpl_acf_configuration_handler;
+  rpl_acf_configuration_handler = nullptr;
+
+  if (use_slave_mask) bitmap_free(&slave_error_mask);
+  my_tz_free();
+  servers_free(true);
+  acl_free(true);
+  grant_free();
+  hostname_cache_free();
+  range_optimizer_free();
+  item_func_sleep_free();
+  lex_free(); /* Free some memory */
+  item_create_cleanup();
+  if (!opt_noacl) udf_unload_udfs();
+  table_def_start_shutdown();
+  delegates_shutdown();
+  plugin_shutdown();
+  gtid_server_cleanup();  // after plugin_shutdown
+  delete_optimizer_cost_module();
+  ha_end();
+  if (tc_log) {
+    tc_log->close();
+    tc_log = nullptr;
+  }
+
+  if (dd::upgrade_57::in_progress()) delete_dictionary_tablespace();
+
+  Recovered_xa_transactions::destroy();
+  delegates_destroy();
+  xa::Transaction_cache::dispose();
+  MDL_context_backup_manager::destroy();
+  table_def_free();
+  mdl_destroy();
+  key_caches.delete_elements();
+  multi_keycache_free();
+  query_logger.cleanup();
+  free_tmpdir(&mysql_tmpdir_list);
+  my_free(opt_bin_logname);
+  free_max_user_conn();
+  delete binlog_filter;
+  rpl_channel_filters.clean_up();
+  end_ssl();
+  vio_end();
+  u_cleanup();
+#if defined(ENABLED_DEBUG_SYNC)
+  /* End the debug sync facility. See debug_sync.cc. */
+  debug_sync_end();
+#endif /* defined(ENABLED_DEBUG_SYNC) */
+
+  delete_pid_file(MYF(0));
+
+  if (print_message && my_default_lc_messages && server_start_time)
+    LogErr(SYSTEM_LEVEL, ER_SERVER_SHUTDOWN_COMPLETE, my_progname,
+           server_version, MYSQL_COMPILATION_COMMENT_SERVER);
+  cleanup_errmsgs();
+
+  sysd::notify("STATUS=Server shutdown complete");
+
+  free_connection_acceptors();
+  Connection_handler_manager::destroy_instance();
+
+  if (!is_help_or_validate_option() && !opt_initialize)
+    resourcegroups::Resource_group_mgr::destroy_instance();
+  mysql_client_plugin_deinit();
+
+  Global_THD_manager::destroy_instance();
+
+  my_free(const_cast<char *>(log_bin_basename));
+  my_free(const_cast<char *>(log_bin_index));
+  my_free(const_cast<char *>(relay_log_basename));
+  my_free(const_cast<char *>(relay_log_index));
+  free_list(opt_early_plugin_load_list_ptr);
+  free_list(opt_plugin_load_list_ptr);
+
+  /*
+    Is this the best place for components deinit? It may be changed when new
+    dependencies are discovered, possibly being divided into separate points
+    where all dependencies are still ok.
+  */
+  log_error_stage_set(LOG_ERROR_STAGE_SHUTTING_DOWN);
+  log_builtins_error_stack(LOG_ERROR_SERVICES_DEFAULT, false, nullptr);
+#ifdef HAVE_PSI_THREAD_INTERFACE
+  if (!is_help_or_validate_option() && !opt_initialize) {
+    unregister_pfs_notification_service();
+    unregister_pfs_resource_group_service();
+  }
+#endif
+  deinit_tls_psi_keys();
+  deinitialize_manifest_file_components();
+  component_infrastructure_deinit();
+  /*
+    component unregister_variable() api depends on system_variable_hash.
+    component_infrastructure_deinit() interns calls the deinit function
+    of components which are loaded, and the deinit functions can have
+    the component system unregister_ variable()  api's, hence we need
+    to call the sys_var_end() after component_infrastructure_deinit()
+  */
+  sys_var_end();
+  free_status_vars();
+
+  finish_client_errs();
+  deinit_errmessage();  // finish server errs
+  DBUG_PRINT("quit", ("Error messages freed"));
+
+  if (have_statement_timeout == SHOW_OPTION_YES) my_timer_deinitialize();
+
+  have_statement_timeout = SHOW_OPTION_DISABLED;
+
+  persisted_variables_cache.cleanup();
+
+  udf_deinit_globals();
+  /*
+    The following lines may never be executed as the main thread may have
+    killed us
+  */
+  DBUG_PRINT("quit", ("done with cleanup"));
+} /* clean_up */
+```
+
+/* 【注】★ 读这段代码的四个要点：
+   ① 第一行 `if (set_server_shutting_down()) return;` 就是 §3.1 的**幂等保护**——
+      它保证 `clean_up()` 只会真正执行一次；
+   ② 全程**没有一处错误检查**：所有调用都是"无返回值直接调"或忽略返回值。
+      关闭路径不处理失败——因为已经没有补救手段了；
+   ③ 两条 `/* ... */` 长注释是仅有的"为什么"说明，都在**约束最容易被破坏的地方**
+      （binlog 依赖、组件变量依赖）——其余顺序靠代码位置本身表达；
+   ④ 最后那句注释 "The following lines may never be executed as the main thread
+      may have killed us" 很直白：连收尾都可能跑不完。 */
+
+**`clean_up()` 的两个调用点**：异常路径 `sql/mysqld.cc:2497-2500`（`unireg_abort` 内，
+`clean_up(...); mysqld_exit(exit_code);`）；正常路径 `sql/mysqld.cc:8364-8365`
+（主线程 join 完 signal 线程之后：`clean_up(true); mysqld_exit(signal_hand_thr_exit_code);`）。
+
+★ **注意调用链**：`close_connections()` **不是** `clean_up()` 调的——它跑在 signal_hand 线程里
+（`mysqld.cc:3735`），主线程 join 该线程（`mysqld.cc:8357-8358`）之后才调 `clean_up()`。
+所以"停连接"与"卸子系统"是**两个线程、两个先后阶段**，不是同一函数里的两步。
+
 | # | 调用 | 为什么放这里 |
 |---|---|---|
 | 1 | `ha_pre_dd_shutdown()` | **最先**。让 SE 停掉所有会访问 DD 的后台线程 |
@@ -864,6 +1035,126 @@ static bool set_server_shutting_down() {
 **几个容易忽略的顺序约束**：
 
 - `gtid_server_cleanup()` 在 `plugin_shutdown()` **之后**：因为 GTID 对象里可能还有对 SE 的引用；而 GTID 的**落盘**必须反过来在 `plugin_shutdown()` **之前**（见 §4）。
+
+#### ★ 第 11 行的证据：`plugin_shutdown()` 里到底怎么触发 InnoDB 刷盘
+
+表格第 11 行说"InnoDB 真正刷盘/checkpoint 发生在这一步（`hton->panic()`）"。调用链三层：
+
+**(1)** `plugin_shutdown()` 按类型卸载（`sql/sql_plugin.cc:379-388`）——
+`plugin_type_deinitialize[]` 里 storage engine 那一项是 `ha_finalize_handlerton`。
+
+**(2)** `ha_finalize_handlerton()`（`sql/handler.cc:723-771`）：
+
+```cpp
+int ha_finalize_handlerton(st_plugin_int *plugin) {
+  handlerton *hton = (handlerton *)plugin->data;
+  DBUG_TRACE;
+
+  /* hton can be NULL here, if ha_initialize_handlerton() failed. */
+  if (!hton) goto end;
+
+  switch (hton->state) {
+    case SHOW_OPTION_NO:
+    case SHOW_OPTION_DISABLED:
+      break;
+    case SHOW_OPTION_YES:
+      if (installed_htons[hton->db_type] == hton)
+        installed_htons[hton->db_type] = nullptr;
+      break;
+  };
+
+  if (hton->panic) hton->panic(hton, HA_PANIC_CLOSE);
+  ...
+```
+
+/* 【注】★ `hton->panic(hton, HA_PANIC_CLOSE)` 这行就是"InnoDB 被要求收尾"的时刻。 */
+
+**(3)** InnoDB 侧 `hton->panic` = `innodb_shutdown()`（`ha_innodb.cc:1593-1629`）：
+
+```cpp
+/** Shut down InnoDB after the Global Data Dictionary has been shut down.
+@see innodb_pre_dd_shutdown()
+@retval 0 always */
+static int innodb_shutdown(handlerton *, ha_panic_function) {
+  DBUG_TRACE;
+
+  if (innodb_inited) {
+    log_pfs_delete_tables();
+
+    innodb_inited = false;
+    ut::delete_(innobase_open_tables);
+    innobase_open_tables = nullptr;
+
+    for (auto file : innobase_sys_files) {
+      ut::delete_(file);
+    }
+    innobase_sys_files.clear();
+    innobase_sys_files.shrink_to_fit();
+
+    mutex_free(&master_key_id_mutex);
+    srv_shutdown();
+    innodb_space_shutdown();
+
+    mysql_mutex_destroy(&innobase_share_mutex);
+    ...
+    os_event_global_destroy();
+  }
+
+  innobase::component_services::deinitialize_service_handles();
+
+  return 0;
+}
+```
+
+/* 【注】★ `srv_shutdown()` 就在这两行之间被调用——它内部才是真正的
+   刷脏（`srv_shutdown_page_cleaners`）、写 checkpoint（`srv_shutdown_log`）、关文件。
+   所以表格第 11 行的说法准确。 */
+
+而**第 13 行的 `ha_end()` 已经退化**（`sql/handler.cc:914-918`，只剩两行注销错误码）:
+
+```cpp
+  my_error_unregister(HA_ERR_FIRST, HA_ERR_LAST);
+  my_free(handler_errmsgs);
+```
+
+#### ★ 第 17 行的证据：`delete_pid_file()` 为什么要比对 pid
+
+```cpp
+/**
+  Remove the process' pid file.
+
+  @param  flags  file operation flags
+*/
+
+static void delete_pid_file(myf flags) {
+  File file;
+  if (opt_initialize || !pid_file_created ||
+      !(file = mysql_file_open(key_file_pid, pidfile_name, O_RDONLY, flags)))
+    return;
+
+  if (file == -1) {
+    LogErr(INFORMATION_LEVEL, ER_CANT_REMOVE_PID_FILE, strerror(errno));
+    return;
+  }
+
+  uchar buff[MAX_BIGINT_WIDTH + 1];
+  /* Make sure that the pid file was created by the same process. */
+  size_t error = mysql_file_read(file, buff, sizeof(buff), flags);
+  mysql_file_close(file, flags);
+  buff[sizeof(buff) - 1] = '\0';
+  if (error != MY_FILE_ERROR && atol((char *)buff) == (long)getpid()) {
+    mysql_file_delete(key_file_pid, pidfile_name, flags);
+    pid_file_created = false;
+  }
+  return;
+}
+```
+
+/* 【注】★ 关键在那句注释 + `atol(buff) == getpid()`：**先读回文件内容，确认是本进程写的才删**。
+   这防止了"新进程已启动、旧进程的收尾把新 pid 文件删掉"的竞态。
+   而"pid 文件消失 ≈ 关完了"之所以成立，是因为删除动作排在
+   `end_ssl() / vio_end() / u_cleanup()` **之后**、`ER_SERVER_SHUTDOWN_COMPLETE` **之前**——
+   即绝大部分清理已完成。 */
 - `sys_var_end()` 在 `component_infrastructure_deinit()` **之后**：组件的 deinit 会调 `unregister_variable()`，需要 `system_variable_hash` 还在。
 - error log 是**最后**关的（在 `my_end()` 之后，由 `destroy_error_log()` 做）——因为整个关闭过程还要写日志。
 

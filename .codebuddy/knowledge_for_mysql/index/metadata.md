@@ -115,7 +115,7 @@ void fsp_sdi_write_root_to_page(page_t *page, const page_size_t &page_size,
 > ★★ 关键区别：**DD 是"SQL 引擎当前相信的事实"，SDI 是"这个 .ibd 文件自己声明的事实"**。前者可能被误删/损坏/版本不匹配，后者随数据文件走。所以：
 > - `ibd2sdi file.ibd` 不需要 mysqld，不需要 DD —— 直接读 page 0 找 root，扫 SDI B-tree
 > - `IMPORT TABLESPACE` / `DISCARD` 之后重挂，靠 SDI 重建
-> - 崩溃后 `dict_table_open_on_id()` 走到 `dict_table_is_sdi(table_id)` 分支时，SDI 表**纯内存构造**（`dict_sdi_create_idx_in_mem`），不查 DD
+> - `dd_table_open_on_id()` 在 `dict_sys->table_id_hash` 未命中、且 `dict_table_is_sdi(table_id)` 时，SDI 表**纯内存构造**（`dict_sdi_create_idx_in_mem`），不查 DD
 
 **为什么 SDI 必须压缩**（`dict0sdi.h:40`）：SDI 是完整表定义的 JSON（含所有列、索引、分区、字符集、注释），单表可达几十 KB。不压缩会让每个 .ibd 头部膨胀出可观空间，且 BLOB 列会溢出页。`Sdi_Compressor` 固定 `compress2(..., 6)`，压缩后长度与原长都存进 SDI 表的 `compressed_len` / `uncompressed_len` 两列——**因为解压前必须知道要分配多大的目标缓冲**。
 
@@ -967,7 +967,7 @@ id++;
 mlog_write_ull(dict_hdr + DICT_HDR_INDEX_ID, id, &mtr);
 ```
 
-唯一分配点是 `dict_create_index()` → `dict_hdr_get_new_id(nullptr, &index->id, ...)`。
+唯一分配点是 `dict_build_index_def()`（`dict0crea.cc`）→ `dict_hdr_get_new_id(nullptr, &index->id, ...)`。
 
 ---
 

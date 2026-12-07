@@ -422,7 +422,7 @@ bool log_buffer_resize_low(log_t &log, size_t new_size, lsn_t end_lsn) {
 
 ### 2.3 数据字典 cache（dict_sys）
 
-dict_sys 的**内存身份**：`dict_init()`（dict0dict.cc:1009-1038）一次 `zalloc` 出 `dict_sys_t` + 两个 hash 表（cell 数 = `buf_pool_get_curr_size() / (512 × UNIV_WORD_SIZE)`，随 BP 大小联动，BP resize 后经 `dict_sys_resize()` 重建）；每个 `dict_table_t`/`dict_index_t` 在各自的 `table->heap`（mem_heap）上分配，`dict_sys->size` 记账字节数。**随表数量增长**：表对象在 LRU 上，字典对象随 table cache 淘汰释放。
+dict_sys 的**内存身份**：`dict_init()`（dict0dict.cc:1009-1038）一次 `zalloc` 出 `dict_sys_t` + 两个 hash 表（cell 数 = `buf_pool_get_curr_size() / (512 × UNIV_WORD_SIZE)`，随 BP 大小联动，BP resize 后经 `dict_resize()`（由 `buf_pool_resize()` 调用）重建）；每个 `dict_table_t`/`dict_index_t` 在各自的 `table->heap`（mem_heap）上分配，`dict_sys->size` 记账字节数。**随表数量增长**：表对象在 LRU 上，字典对象随 table cache 淘汰释放。
 
 注意：不存在 `innodb_dictionary` 系统变量——8.0 的权威 DD 缓存主体在 Server 层 `sql/dd/cache/`（见 3.8），dict_sys 只缓存 SE private 元数据。dict_sys 的结构与"两套字典并存"机制见 [innodb_dict.md](../../server/dd/innodb_dict.md)。
 

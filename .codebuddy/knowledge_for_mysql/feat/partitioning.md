@@ -18,6 +18,7 @@
 - [核心实现](#核心实现)
   - [一、元数据：建表 → DD 持久化 → 打开与对象模型](#一元数据建表--dd-持久化--打开与对象模型)
   - [二、运行期路由：行 → 分区、写、改删、读、裁剪](#二运行期路由行--分区写改删读裁剪)
+    - [★ HASH / KEY 分区：为什么没有"分区定义"](#-hash--key-分区为什么没有分区定义)
   - [三、分区级 DDL：结构变更 / TRUNCATE / EXCHANGE / 维护](#三分区级-ddl结构变更--truncate--exchange--维护)
   - [四、分区 DDL 的原子性与崩溃恢复](#四分区-ddl-的原子性与崩溃恢复)
   - [五、统计、代价估算与优化器反馈](#五统计代价估算与优化器反馈)
@@ -1317,6 +1318,87 @@ uint32 Partition_helper::ph_calculate_key_hash_value(Field **field_array) {
 
 > ★★ **"按 collation 计算哈希"的落点是 `field->hash()`**（内部走 `field->charset()->coll->hash_sort`）。而 5.1 兼容模式下**数值/时间/ENUM/SET 强制用 binary/latin1 哈希**——这就是 `ALGORITHM=1` 与 `ALGORITHM=2` 分区结果不同的根源，也是升级必须谨慎的原因。
 > ★ `copy_to_part_field_buffers` 只处理 VARCHAR / 非 binary collation，且 **NULL 字段跳过**（保持原指针）。
+
+##### ★ HASH / KEY 分区：为什么没有"分区定义"
+
+HASH 与 KEY 是四种分区里唯一**不需要声明每个分区长什么样**的两种——因为"分区号"不是从一张映射表查出来的，而是**对一行数据算出来的**。对比一下就清楚了：
+
+| | RANGE / LIST | HASH / KEY |
+|---|---|---|
+| 分区定义 | 必须逐个声明（`VALUES LESS THAN` / `VALUES IN`） | **无定义**，`PARTITION p0, p1...` 只起名，不声明取值范围 |
+| 行 → 分区 | 查表：二分 `range_int_array` / `list_array` | **算**：`hash(行) % N` |
+| 分区数变了 | 只在末尾增删时映射不变 | **所有行的映射都可能变**（基数 N 变了）→ 改分区数必须重算搬迁 |
+| 分布 | 由取值范围决定，容易倾斜 | 由哈希函数的均匀性决定（**不保证绝对均匀**） |
+
+SQL 形态（`PARTITIONS n` 不写则 n = 1）：
+
+```sql
+CREATE TABLE t (
+  id   INT NOT NULL,
+  name VARCHAR(32) NOT NULL,
+  PRIMARY KEY (id)
+) PARTITION BY HASH(id) PARTITIONS 4;          -- ① 用户表达式 + 取模
+
+-- 变体：LINEAR（位运算代替取模）/ KEY（引擎内置哈希，列可非整型）
+PARTITION BY LINEAR HASH(id) PARTITIONS 4;      -- ②
+PARTITION BY KEY(name) PARTITIONS 4;            -- ③ 注意：等价于 PARTITION BY KEY ALGORITHM=2 (name)
+PARTITION BY KEY ALGORITHM=1 (name) PARTITIONS 4;  -- ④ 5.1 兼容哈希，落盘结果与 ③ 不同
+```
+
+> ★ **只有 `HASH(expr)` 要求表达式必须是整型**（`partition_info.cc:1886`：字段 `result_type() != INT_RESULT` 且不是 `HASH + list_of_part_fields` 时直接报 `ER_FIELD_TYPE_NOT_ALLOWED_AS_PARTITION_FIELD`）。`KEY(...)` 用引擎哈希，所以 `KEY(name)` 里 `name` 是字符串也合法——这也是**实践中字符串列分区只能用 KEY** 的原因。
+
+**普通 HASH：就一行取模**
+
+```cpp
+static int get_part_id_hash(uint num_parts, Item *part_expr, uint32 *part_id,
+                            longlong *func_value) {
+  longlong int_hash_id;
+  if (part_val_int(part_expr, func_value)) return HA_ERR_NO_PARTITION_FOUND;
+
+  int_hash_id = *func_value % num_parts;
+
+  *part_id = int_hash_id < 0 ? (uint32)-int_hash_id : (uint32)int_hash_id;
+  return false;
+}
+```
+
+- ★ **负值取绝对值**：`HASH(-1) PARTITIONS 4` 落在分区 1，不是分区 -1。所以"用 `ABS()` 包一层"是**不必要的**俗套写法。
+- ★★ **NULL 落在分区 0，但这是"算出来的"不是"规定的"**：`part_val_int()` 在表达式求值为 NULL 时把结果置成 `LLONG_MIN`（`sql/sql_partition.cc:2497`），而 `LLONG_MIN % num_parts` 在 C++ 里恒等于 0。对比 RANGE——它是**显式**写了 `if (null_value) *part_id = 0`；LIST 则必须显式声明 `VALUES IN (NULL)` 才有 `has_null_part_id`，否则报 `HA_ERR_NO_PARTITION_FOUND`。**三种类型三种 NULL 语义**，且 HASH 这条是取模运算的副产品，不是设计意图（源码里没有任何注释说明它）。
+
+**LINEAR HASH：用位运算换"分裂友好"**
+
+```cpp
+/* 掩码：不小于 num_parts 的最小 2**n - 1（num_parts=6 → mask=7） */
+for (mask = 1; mask < num_parts; mask <<= 1) ;
+part_info->linear_hash_mask = mask - 1;
+
+static uint32 get_part_id_from_linear_hash(longlong hash_value, uint mask,
+                                           uint num_parts) {
+  uint32 part_id = (uint32)(hash_value & mask);
+
+  if (part_id >= num_parts) {                    // ★ 落到"还没建出来的"虚拟分区
+    uint new_mask = ((mask + 1) >> 1) - 1;       // ★ 掩码折半，再取一次
+    part_id = (uint32)(hash_value & new_mask);
+  }
+  return part_id;
+}
+```
+
+> **理论溯源**：这就是 Litwin 的 **linear hashing**（源码注释直接引了 *Linear hashing: a new tool for file and table addressing*, VLDB-80，收在 Stonebraker 编的 Readings in Database Systems 2nd ed.）。它的价值不在"更快"（两次位运算并不比一次取模便宜多少），而在**加减分区时的数据搬迁量**：
+> - 普通 HASH：N 4→5，几乎所有行都要搬家（基数变了）；
+> - LINEAR HASH：N 4→5，`mask` 从 3 变 7，只有**落在虚拟分区 4~7 的那些行**需要重新落位，其余不动。
+> 代价是**分布更不均匀**——第二次 `& new_mask` 把两个虚拟分区折到一个真实分区上，所以分区 0 的负载天然偏重。这是用均匀性换可管理性。
+
+**KEY：哈希函数由引擎给**
+
+`get_part_id_key()` 只有两行——`calculate_key_hash_value(field_array) % num_parts`，真正的哈希在 `Partition_helper::ph_calculate_key_hash_value()`（见上一节）。两点值得记住：
+
+1. 哈希是**逐字段累加**的（`nr1=1, nr2=4` 滚动），字段顺序变了结果就变；
+2. `ALGORITHM=1`（5.1 兼容）与 `ALGORITHM=2`（5.5+ 默认）**落盘结果不同**，因为数值/时间/ENUM/SET 类字段在 5.1 模式下被强制用 binary / latin1 哈希。跨版本升级时用错算法会读到"行不在它该在的分区"。
+
+**能不能裁剪**：**能，但只有等值条件**——且条件是"分区表达式用到的**每个**字段都被绑成常量"。此时根本不需要反解哈希，直接把常量填进记录、调一次 `get_part_partition_id()` 就知道落在哪个分区（这正是"哈希不可逆"反而无所谓的原因：只需正向算一次）。范围条件、或只绑定了部分字段 → 全分区。算法细节见 [`07_optimize/12_partition_pruning.md`](../server/query/07_optimize/12_partition_pruning.md)。
+
+> ★ 实践判据：想让 HASH 分区的查询裁得掉，**`WHERE` 必须写成对全部分区列的等值**，例如 `PARTITION BY HASH(id)` 时的 `WHERE id = 42`；`WHERE id IN (1,2,3)` 会展开成 3 个等值点，各自算一次分区号，仍然裁得掉（但当值很多时会被 `n_values > 32 && n_values > 2*num_parts` 的兜底放弃）。
 
 #### 2.3 分区裁剪：把 WHERE 变成分区集合
 

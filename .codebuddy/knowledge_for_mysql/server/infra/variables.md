@@ -15,6 +15,7 @@
   - [F. 特殊 SET 分支与 `SET_VAR` hint](#f-特殊-set-分支与-set_var-hint)
   - [G. 状态变量：`SHOW STATUS` → PFS](#g-状态变量show-status--pfs)
 - [H. 与 PFS / I_S 系统表的关系](#h-与-pfs--i_s-系统表的关系)
+- [I. 设置方式全景与冲突优先级](#i-设置方式全景与冲突优先级)
 - [变量体系相关的元变量](#变量体系相关的元变量)
 - [Misc](#misc)
 - [参考](#参考)
@@ -2493,6 +2494,157 @@ opt_var_type:
 - **`mysql.component`**（DD 表）：组件注册系统变量时，变量名是 `component_name.var_name` 点分格式——组件被卸载，其变量随 `UNINSTALL COMPONENT` 从 dynamic hash 摘除（`component_sys_variable_unregister`）。
 - **`sys` schema**：`sys.metrics` 等视图基于 `performance_schema.global_status`/`status_by_user` 等表构建——变量体系是 sys 视图的底层数据源。
 - **`performance_schema.global_variables` vs `variables_info`**：前者给"当前值"，后者给"值从哪来"——排障时两者配合（`variables_info` 无索引、不可 TRUNCATE）。
+
+---
+
+## I. 设置方式全景与冲突优先级
+
+前面 A~H 讲的是机制，这一节收口回答两个实践问题：**到底有几种方式能设置一个系统变量？它们冲突时谁赢、怎么表现？**
+
+### 1. 设置方式全景（9 种 + 2 个附属机制）
+
+| # | 方式 | 生效时机 | 作用范围 | 跨重启？ | 源码入口 |
+|---|---|---|---|---|---|
+| ① | **编译默认值** | 进程启动（`sys_var` 构造） | global | —（是基线） | `global_var(T) = def_val`（sys_vars.h:222） |
+| ② | **配置文件 my.cnf**（可多份） | 启动 | global | ✅ 文件持久 | `load_defaults` → `setval` |
+| ③ | **命令行 `--x=N`** | 启动 | global | ❌ 每次要重输 | `my_handle_options2` → `setval` |
+| ④ | **mysqld-auto.cnf**（PERSIST/PERSIST_ONLY 写的） | 启动（argv 尾部） | global | ✅ | `append_parse_early_variables` / `append_read_only_variables` |
+| ⑤ | `SET GLOBAL` | 运行期 | global + 之后的新连接 | ❌ **重启丢** | `global_update` |
+| ⑥ | `SET SESSION` / `SET @@x` | 运行期 | 本会话 | ❌ | `session_update` |
+| ⑦ | `SET PERSIST` | 运行期 | global + 写文件 | ✅（含运行值） | `set_variable` + `flush_to_file` |
+| ⑧ | `SET PERSIST_ONLY` | 下次启动（运行值**不变**） | global | ✅（仅文件） | 只 `flush_to_file` |
+| ⑨ | `SET_VAR` optimizer hint | 单条语句执行期间 | 语句级临时 | ❌ | `Sys_var_hint::update_vars` / `restore_vars` |
+| 附 | `--maximum-x=N` | 启动 | **约束**（不是设值） | ❌ | 写 `max_system_variables` |
+| 附 | **自动推算**（`innodb_dedicated_server`） | 启动 | global | ❌ | `innodb_buffer_pool_size_init()` |
+
+> **环境变量的澄清**：MySQL **不支持**用环境变量直接设置系统变量值。`getenv` 只出现在三处且都只影响"配置文件在哪里/group 是什么"：`MYSQL_HOME`（加入搜索目录）、`MYSQL_GROUP_SUFFIX`（group 后缀）、`MYSQL_TEST_LOGIN_FILE`/`HOME`（login 文件）——见 `my_default.cc:1396/1665/1690`。别把客户端的环境变量（`MYSQL_PWD` 等）混进来。
+
+### 2. 启动期优先级：argv 顺序的 last-wins
+
+**关键认知：MySQL 没有"优先级判断"的代码，优先级是"顺序 setval"的自然结果**——`my_handle_options2` 从头到尾扫 argv，每命中一个选项立刻写 `optp->value`（就是 `sys_var` 的存储地址），后写的覆盖先写的。而 argv 的段序是（详见 B.2）：
+
+```
+[0] 程序名
+[1..N]   配置文件选项（按搜索顺序：/etc/my.cnf → /etc/mysql/my.cnf → SYSCONFDIR
+         → MYSQL_HOME → --defaults-extra-file → ~/.my.cnf）
+[N+1]    ----args-separator----
+[N+2..M] 命令行选项
+[M+1]    ----persist-args-separator----
+[M+2..K] mysqld-auto.cnf 选项（--loose_ 前缀）
+```
+
+所以启动期优先级（后者胜）：
+
+```
+编译默认值
+  < 配置文件 A < 配置文件 B（搜索顺序后者胜；同一文件内也是后者胜）
+  < 命令行
+  < mysqld-auto.cnf（persisted）
+```
+
+**最容易记错的一条**：`SET PERSIST` 的值优先级**高于命令行**。你如果在命令行写了 `--max_connections=1000` 又 `SET PERSIST max_connections=500`，重启后生效的是 **500**（persisted 段在 argv 最后）。
+
+### 3. 运行期优先级
+
+```
+SET_VAR hint（语句内临时最高）
+  > SET SESSION（本会话）
+  > SET GLOBAL（会覆盖启动值，不管启动值来自命令行还是 PERSIST）
+  > 启动值（编译默认/配置文件/命令行/persisted）
+           ↑ 但都被 --maximum-x 上限约束（钳制）
+```
+
+补充两条：⑤ `SET GLOBAL` 改的是内存，**重启必然回到启动值**（除非同时 PERSIST）；⑥ `SET SESSION` 只改本会话副本，新连接仍拷贝 global。
+
+### 4. 冲突表现矩阵（源码级）
+
+| 冲突场景 | 实际表现 | 源码依据 |
+|---|---|---|
+| 同一选项出现多次 | **last-wins，无警告** | 顺序 `setval` |
+| 配置文件 vs 命令行 | 命令行胜 | argv 段序 |
+| 命令行 vs PERSIST | **PERSIST 胜** | persisted 段在 argv 尾 |
+| `SET` 超过 `--maximum-x` | ⚠️ **静默钳制到上限 + warning**（**不报错**） | `sys_vars.h:275-294` + `throw_bounds_warning` |
+| `SET` 值不是 `block_size` 倍数 | 自动对齐取整 | `getopt_ull_limit_value(uv, &option, &fixed)` |
+| 只读变量 `SET GLOBAL` | `ER_INCORRECT_GLOBAL_LOCAL_VAR`（"read only"） | `set_var::resolve` |
+| 只读变量想改 | **唯一出路是 `PERSIST_ONLY`**（重启生效） | `resolve` 中 `type != OPT_PERSIST_ONLY` 的特判 |
+| `ONLY_SESSION` 变量 `SET GLOBAL` | `ER_LOCAL_VARIABLE` | `check_scope` |
+| GLOBAL-only 变量 `SET SESSION` | `ER_GLOBAL_VARIABLE` | `check_scope` |
+| 非持久化变量 `SET PERSIST` | `ER_INCORRECT_GLOBAL_LOCAL_VAR`（"non persistent"） | `resolve` 的 `is_non_persistent()` 分支 |
+| `SET GLOBAL` 后重启 | 值丢失 | 只写内存 |
+| `PERSIST_ONLY` 设只读变量 | **运行值当场不变**，下次启动才生效 | 只 `flush_to_file` |
+| 插件未加载时的 `--plugin_var` | `--loose-` 前缀降级为 warning；否则报错退出 | `my_getopt` 的 loose 处理 |
+| 敏感变量 | 无 `SENSITIVE_VARIABLES_OBSERVER` 则值被隐藏/不可设 | `SENSITIVE` flag |
+
+**最值得记住的一条**：`--maximum-x=N` 是**软约束且静默**——设 `SET GLOBAL max_connections=99999` 而启动时有 `--maximum-max-connections=5000`，结果是**静默变成 5000 并给个 warning，不报错**。很多"我明明设了却不生效"的排查都栽在这里。
+
+### 5. `--maximum-x=N` 的完整机制（贴代码）
+
+存储位置是 `max_system_variables`（与 `global_system_variables` 并列的第三份全局结构，`mysqld.cc:1542`），**写入发生在 `sys_var` 构造时**：
+
+```cpp
+// sql/sys_vars.h: Sys_var_integer 构造函数
+option.var_type = ARGT;
+if ((min_val % block_size) != 0) min_val += block_size - (min_val % block_size);
+option.min_value = min_val;
+option.max_value = max_val - (max_val % block_size);
+option.block_size = block_size;
+option.u_max_value = (uchar **)max_var_ptr();   // ← 告诉 getopt "上限值"存在哪
+if (max_var_ptr()) *max_var_ptr() = max_val;    // ← 默认上限 = 变量自身的 max_val
+if (offset >= 0) global_var(T) = def_val;       // ← 编译默认值写入（仅 SESSION scope）
+```
+
+注意 `if (max_var_ptr()) *max_var_ptr() = max_val;`：默认上限就是变量类型上限（`max_val`），**等于不限制**；只有显式给了 `--maximum-x=N` 才把这里改小（getopt 解析时通过 `option.u_max_value` 写进去）。
+
+校验时的钳制（`do_check`，`sys_vars.h:275-294`）：
+
+```cpp
+if (max_var_ptr()) {
+  /* check constraint set with --maximum-...=X */
+  if (SIGNED) {
+    longlong max_val = *max_var_ptr();
+    if (((longlong)(var->save_result.ulonglong_value)) > max_val)
+      var->save_result.ulonglong_value = max_val;   // ← 钳制，不报错
+    max_val = -max_val;                              // 有符号变量对称限制负值
+    if (((longlong)(var->save_result.ulonglong_value)) < max_val)
+      var->save_result.ulonglong_value = max_val;
+  } else {
+    ulonglong max_val = *max_var_ptr();
+    if (var->save_result.ulonglong_value > max_val)
+      var->save_result.ulonglong_value = max_val;
+  }
+}
+return throw_bounds_warning(thd, name.str,
+    var->save_result.ulonglong_value != (ulonglong)v, ...);   // ← 只发 warning
+```
+
+关键词是 `throw_bounds_warning`——**warning 不是 error**，语句照样成功。
+
+### 6. 自动推算：靠"来源 == COMPILED"判断用户有没有显式设过
+
+`innodb_dedicated_server=ON` 时，InnoDB 要自动算 `innodb_buffer_pool_size` 等，但**必须不覆盖用户显式设的值**。它的做法就是查询变量的 `enum_variable_source`（`ha_innodb.cc:4534`）：
+
+```cpp
+static void innodb_buffer_pool_size_init() {
+  if (srv_dedicated_server && sysvar_source_svc != nullptr) {
+    static const char *variable_name = "innodb_buffer_pool_size";
+    enum enum_variable_source source;
+    if (!sysvar_source_svc->get(variable_name, strlen(variable_name), &source)) {
+      if (source == COMPILED) {                    // ← 只有"没人设过"才自动推算
+        ... srv_buf_pool_size = server_mem * 0.75 * GB ...
+      } else {
+        ib::warn(ER_IB_MSG_533)
+          << "Option innodb_dedicated_server is ignored for"
+             " innodb_buffer_pool_size because"
+             " innodb_buffer_pool_size=" << srv_buf_pool_curr_size
+          << " is specified explicitly.";         // ← 用户设过就放弃并告警
+      }
+    }
+  }
+```
+
+同样的套路用于 `innodb_flush_method`（`ha_innodb.cc:4995-5013`，`source == COMPILED` 才设 `O_DIRECT_NO_FSYNC`）和 redo log capacity（4681 起）。
+
+**这是"来源追踪（B.8 / variables_info）"被真正消费的地方**——不是只给用户看的元数据，InnoDB 自己靠它决定"能不能覆盖这个值"。`innodb_dedicated_server` 自身则注册为 `PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_NOPERSIST | PLUGIN_VAR_READONLY`（`ha_innodb.cc:22273`）——只读且不可持久化。
 
 ---
 

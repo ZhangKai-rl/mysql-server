@@ -508,16 +508,245 @@ longlong ha_innobase::get_memory_buffer_size() const { return srv_buf_pool_curr_
 ⇒ `scan_time()` 返回页数的**无单位数字**，被 `table_scan_cost()` 直接当页数乘单价。所以 `innodb_stats_persistent_sample_pages` 导致的 `stat_clustered_index_size` 变化会**线性**传导到全表扫描代价。
 
 ⚠️ 一个乐观结论的来源：`estimate_in_memory_buffer()` 的分母是**整块 buffer pool**，表大小用 `data_file_length`（含碎片）。30GB buffer pool + 6GB 表 → `percent_of_mem=0.2` → `in_mem=1.0`（"整表常驻"）。
-### 1.4 系统表与配置方式
+### 1.4 ★ `mysql.engine_cost` 全链路：建表、配置生效、查询期取用
 
-- server 常量 → **`mysql.server_cost`**；engine 常量 → **`mysql.engine_cost`**（建表 `scripts/mysql_system_tables.sql:529-582`）
-- `default_value` 是 **GENERATED VIRTUAL 列**（SQL 里硬编码默认值，所以源码注释说"改默认值要同步改这里"）
-- 用法：`UPDATE mysql.server_cost SET cost_value=X WHERE cost_name='row_evaluate_cost';` + `FLUSH OPTIMIZER_COSTS`（`cost_value=NULL` 表示用默认）
-- `engine_cost` 主键 `(cost_name, engine_name, device_type)`：可配 `engine_name='default'`（全局）与具体 `engine_name='InnoDB'`（覆盖）。**引擎特定值永远优先**（`opt_costconstants.cc:196-215`）
-- 加载：`opt_costconstantcache.cc:395-407`，`reload()` 由 `FLUSH OPTIMIZER_COSTS` 触发
-- 值必须 `> 0.0`，否则 `INVALID_COST_VALUE`
+> 这张表的"可配置"不是靠 trigger 或存储过程实现，而是靠**双份硬编码默认值 + 全量重读 + 引用计数快照**拼出来的。下面按"建表 → `FLUSH OPTIMIZER_COSTS` 怎么读表 → 查询期怎么 O(1) 取到对应引擎的常量"的顺序过一遍。
 
-> `MAX_STORAGE_CLASSES = 1`（`opt_costconstants.h:58`）——每引擎当前只有一套常量（device_type 维度预留未启用）。
+#### 1.4.1 建表语句：两份"默认值"的来源问题
+
+`scripts/mysql_system_tables.sql` 里完整的两张表定义：
+
+```sql
+-- server_cost
+CREATE TABLE IF NOT EXISTS server_cost (
+  cost_name   VARCHAR(64) NOT NULL,
+  cost_value  FLOAT DEFAULT NULL,
+  last_update TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  comment     VARCHAR(1024) DEFAULT NULL,
+  default_value FLOAT GENERATED ALWAYS AS
+    (CASE cost_name
+       WHEN 'disk_temptable_create_cost' THEN 20.0
+       WHEN 'disk_temptable_row_cost' THEN 0.5
+       WHEN 'key_compare_cost' THEN 0.05
+       WHEN 'memory_temptable_create_cost' THEN 1.0
+       WHEN 'memory_temptable_row_cost' THEN 0.1
+       WHEN 'row_evaluate_cost' THEN 0.1
+       ELSE NULL
+     END) VIRTUAL,
+  PRIMARY KEY (cost_name)
+) ENGINE=InnoDB ...;
+
+INSERT IGNORE INTO server_cost(cost_name) VALUES
+  ("row_evaluate_cost"), ("key_compare_cost"),
+  ("memory_temptable_create_cost"), ("memory_temptable_row_cost"),
+  ("disk_temptable_create_cost"), ("disk_temptable_row_cost");
+
+-- engine_cost
+CREATE TABLE IF NOT EXISTS engine_cost (
+  engine_name VARCHAR(64) NOT NULL,
+  device_type INTEGER NOT NULL,
+  cost_name   VARCHAR(64) NOT NULL,
+  cost_value  FLOAT DEFAULT NULL,
+  last_update TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  comment     VARCHAR(1024) DEFAULT NULL,
+  default_value FLOAT GENERATED ALWAYS AS
+    (CASE cost_name
+       WHEN 'io_block_read_cost' THEN 1.0
+       WHEN 'memory_block_read_cost' THEN 0.25
+       ELSE NULL
+     END) VIRTUAL,
+  PRIMARY KEY (cost_name, engine_name, device_type)
+) ENGINE=InnoDB ...;
+
+INSERT IGNORE INTO engine_cost(engine_name, device_type, cost_name) VALUES
+  ("default", 0, "memory_block_read_cost"),
+  ("default", 0, "io_block_read_cost");
+```
+
+三点：
+
+1. **`default_value` 这一列只是"给 DBA 看的参考"，不参与任何加载逻辑**——它是 `GENERATED ALWAYS AS (CASE ...)` 的虚拟列，纯 SQL 字面量；真正被代码读取、决定实际生效值的是同一行的 `cost_value` 列（`NULL` = 用默认）。**真正的默认值在 `opt_costconstants.cc` 的 `Server_cost_constants::ROW_EVALUATE_COST = 0.1` 等静态常量里**（见 1.3 节），与这张虚拟列的 `CASE` 表达式是**两处硬编码、人工保持同步**——源码注释原文正是 *"Column definition for default_value needs to be updated when a default value is changed"*。这是典型的"文档性常量 vs 生效性常量"分裂，改值时漏改任一处都不会报错，只会出现 `SELECT * FROM engine_cost` 显示的默认值和实际生效值不一致
+2. **初始只插入"骨架行"**（`INSERT IGNORE ... VALUES ("row_evaluate_cost")`，只填主键列，`cost_value` 留 `NULL`）。DBA 要配置时执行 `UPDATE`，不是 `INSERT`——这也是为什么"配置一个不存在的 `cost_name`"不会报错而是静默无效（`read_*_cost_constants` 按行遍历，遇到不认识的名字才在 `update_*_cost_constant` 里返回 `UNKNOWN_COST_NAME` 并记日志）
+3. **`engine_cost` 初始只插入 `engine_name='default'` 两行**，没有预插任何具体引擎（如 `'InnoDB'`）的行——具体引擎的覆盖行要 DBA 自己 `INSERT`
+4. **这是 DD（数据字典）注册的系统表**：`sql/dd/impl/system_registry.cc` 里 `register_table("engine_cost", system)`，与 `mysql.user`、`mysql.db` 同属 DD system tables 清单，不是普通 InnoDB 表——这解释了为什么它在 `--initialize` 阶段"还没创建"时读取会失败（见下）
+
+#### 1.4.2 配置生效：`FLUSH OPTIMIZER_COSTS` → `reload()` → 全量重读两张表
+
+```cpp
+// [C12] sql/opt_costconstantcache.cc —— Cost_constant_cache::reload()
+void Cost_constant_cache::reload() {
+  // 先从源码里的默认值重新造一套（不是在旧快照上增量改）
+  Cost_model_constants *cost_constants = create_defaults();
+  // 再用两张系统表里的非 NULL 值覆盖
+  read_cost_constants(cost_constants);
+  // 整体换成新快照
+  update_current_cost_constants(cost_constants);
+}
+```
+
+**`reload()` 每次都是"default 重建 + 全表重读"，不是增量 patch**——`UPDATE engine_cost SET cost_value=NULL` 之后 `FLUSH`，值会真的退回默认，因为新对象本来就是从默认值 new 出来的。
+
+`read_cost_constants` 必须**自建一个 `THD`** 才能打开表：
+
+```cpp
+// [C12]
+static void read_cost_constants(Cost_model_constants *cost_constants) {
+  THD *orig_thd = current_thd;
+  THD *thd = new THD;                 // ★ 不用当前 THD——它可能已经开关过表，
+  thd->thread_stack = pointer_cast<char *>(&thd);  //   此时再打开新表会失败
+  thd->store_globals();
+  lex_start(thd);
+
+  Table_ref tables[2] = {Table_ref("mysql", "server_cost", TL_READ),
+                         Table_ref("mysql", "engine_cost", TL_READ)};
+  tables[0].next_global = tables[0].next_local =
+      tables[0].next_name_resolution_table = &tables[1];   // 两表串成一条链，一次 open
+
+  if (!open_and_lock_tables(thd, tables, MYSQL_LOCK_IGNORE_TIMEOUT)) {
+    read_server_cost_constants(thd, tables[0].table, cost_constants);
+    read_engine_cost_constants(thd, tables[1].table, cost_constants);
+  } else {
+    // ★ --initialize 早期（handlerton 初始化阶段）与 5.7→8.0 升级期间，
+    //   这两张表可能还不存在：只在"插件已初始化 且 不在 --initialize/5.7 升级"时才告警
+    if (dynamic_plugins_are_initialized ||
+        (!opt_initialize && !dd::upgrade_57::in_progress()))
+      LogErr(WARNING_LEVEL, ER_FAILED_TO_OPEN_COST_CONSTANT_TABLES);
+  }
+  trans_commit_stmt(thd);
+  close_thread_tables(thd);
+  lex_end(thd->lex);
+  delete thd;
+  if (orig_thd) orig_thd->store_globals();   // 还原调用者的 THD 上下文
+}
+```
+
+`read_engine_cost_constants` 读表时**按列位置、不按列名**取值——这段代码对 `ALTER TABLE mysql.engine_cost` 改列顺序是脆弱的：
+
+```cpp
+// [C12]
+static void read_engine_cost_constants(THD *thd, TABLE *table,
+                                        Cost_model_constants *cost_constants) {
+  unique_ptr_destroy_only<RowIterator> iterator =
+      init_table_iterator(thd, table, false, false);
+  table->use_all_columns();
+  while (!iterator->Read()) {
+    if (!table->field[3]->is_null()) {        // field[3] = cost_value，NULL 跳过（用默认）
+      table->field[0]->val_str(&engine_name); // field[0] = engine_name
+      const int device_type = (int)table->field[1]->val_int();  // field[1] = device_type
+      table->field[2]->val_str(&cost_name);   // field[2] = cost_name
+      const float value = (float)table->field[3]->val_real();   // field[3] = cost_value
+      const cost_constant_error err = cost_constants->update_engine_cost_constant(
+          thd, engine_name.lex_cstring(), device_type, cost_name.lex_cstring(), value);
+      if (err != COST_CONSTANT_OK)
+        report_engine_cost_warnings(engine_name.lex_cstring(), device_type,
+                                     cost_name.lex_cstring(), value, err);
+    }
+  }
+}
+```
+
+`update_engine_cost_constant` 正是 `engine_name='default'` 与具体引擎名**两条不同路径**的分岔点：
+
+```cpp
+// [C1] sql/opt_costconstants.cc
+cost_constant_error Cost_model_constants::update_engine_cost_constant(
+    THD *thd, const LEX_CSTRING &se_name, uint storage_category,
+    const LEX_CSTRING &name, double value) {
+  if (storage_category >= MAX_STORAGE_CLASSES) return INVALID_DEVICE_TYPE;
+
+  if (my_strcasecmp(&my_charset_utf8mb3_general_ci, "default", se_name.str) == 0) {
+    // ★ engine_name='default'：遍历所有已安装引擎，走 update_default()（只改"仍是默认值"的那些）
+    return update_engine_default_cost(name, storage_category, value);
+  } else {
+    // ★ 具体引擎名：按名字查 handlerton slot，只改这一个引擎，走 update()（无条件覆盖）
+    const uint ht_slot_id = find_handler_slot_from_name(thd, se_name);
+    if (ht_slot_id == HA_SLOT_UNDEF) return UNKNOWN_ENGINE_NAME;
+    SE_cost_constants *se_cc = m_engines[ht_slot_id].get_cost_constants(storage_category);
+    return se_cc->update(name, value);
+  }
+}
+
+cost_constant_error Cost_model_constants::update_engine_default_cost(
+    const LEX_CSTRING &name, uint storage_category, double value) {
+  cost_constant_error retval = UNKNOWN_COST_NAME;
+  for (size_t i = 0; i < m_engines.size(); ++i) {
+    SE_cost_constants *se_cc = m_engines[i].get_cost_constants(storage_category);
+    if (se_cc) {
+      const cost_constant_error err = se_cc->update_default(name, value);  // → update_cost_value(..., is_default=true)
+      if (err != UNKNOWN_COST_NAME) retval = err;
+    }
+  }
+  return retval;
+}
+```
+
+⇒ **这就是"引擎特定值永远优先"的真正机制**：`default` 行只调 `update_default()`（内部 `update_cost_value` 对已经被具体引擎值覆盖过的常量直接跳过，见 1.3 节代码），具体引擎名行调的是**无条件覆盖**的 `update()`。**行的读取顺序不影响结果**——不管 `engine_cost` 表里 `default` 行和 `InnoDB` 行谁先被 `iterator->Read()` 读到，具体引擎值都不会被 default 值冲掉。
+
+`find_handler_slot_from_name` 把**引擎名字符串**解析成**handlerton 数组下标**：
+
+```cpp
+// [C1]
+uint Cost_model_constants::find_handler_slot_from_name(THD *thd, const LEX_CSTRING &name) const {
+  const plugin_ref plugin = ha_resolve_by_name(thd, &name, false);
+  if (!plugin) return HA_SLOT_UNDEF;             // 引擎名拼错/未安装 → UNKNOWN_ENGINE_NAME
+  handlerton *ht = plugin_data<handlerton *>(plugin);
+  return ht->slot;
+}
+```
+
+#### 1.4.3 构造期按引擎建数组 + 查询期 O(1) 定位
+
+`Cost_model_constants` 的常量集合是**按 handlerton slot 下标的数组**，不是按名字查的 map——这是为什么 1.4.2 的"解析引擎名"只在**配置加载时**做一次，查询期不必再做字符串比较：
+
+```cpp
+// [C1] 构造函数：为每一个已安装的存储引擎各建一份 SE_cost_constants
+Cost_model_constants::Cost_model_constants()
+    : m_engines(PSI_NOT_INSTRUMENTED, num_hton2plugins()), m_ref_counter(0) {
+  for (size_t engine = 0; engine < m_engines.size(); ++engine) {
+    const handlerton *ht = hton2plugin(engine)
+                                ? static_cast<handlerton *>(hton2plugin(engine)->data)
+                                : nullptr;
+    for (uint storage = 0; storage < MAX_STORAGE_CLASSES; ++storage) {
+      SE_cost_constants *se_cost = nullptr;
+      // ★ 扩展点：引擎可以实现 ht->get_cost_constants 返回自己的 SE_cost_constants 子类
+      if (ht && ht->get_cost_constants) se_cost = ht->get_cost_constants(storage);
+      if (se_cost == nullptr) se_cost = new SE_cost_constants();  // 没实现就用通用默认值
+      m_engines[engine].set_cost_constants(se_cost, storage);
+    }
+  }
+}
+
+// 查询期：table->cost_model() 最终落到这里，O(1) 数组下标，不查字符串
+const SE_cost_constants *Cost_model_constants::get_se_cost_constants(const TABLE *table) const {
+  const uint slot = table->file->ht->slot;
+  return slot < m_engines.size() ? m_engines[slot].get_cost_constants(DEFAULT_STORAGE_CLASS)
+                                  : &default_cost;   // 会话期动态装的新引擎未入快照 → 退默认值
+}
+```
+
+⇒ 全仓 grep `->get_cost_constants =` **零命中**：这是 `handlerton` 预留的扩展点（任何存储引擎都可以提供自己的代价常量子类，覆盖 `memory_block_read_cost`/`io_block_read_cost` 以外的行为），**但 8.0.39 没有任何内置引擎（包括 InnoDB）实现它**。InnoDB 只是通过 `scan_time()`/`read_time()` override（1.3 节已剖析）来影响代价，没有走这条"整套常量替换"的扩展点。
+
+#### 1.4.4 引用计数快照：`FLUSH` 不打断正在跑的查询
+
+```cpp
+// [C12] 换版本的完整实现
+void Cost_constant_cache::update_current_cost_constants(Cost_model_constants *new_cc) {
+  new_cc->inc_ref_count();            // 新快照先计 1 引用（代表"当前生效"这一份引用）
+  mysql_mutex_lock(&LOCK_cost_const);
+  if (current_cost_constants) {
+    if (current_cost_constants->dec_ref_count() == 0)
+      delete current_cost_constants;  // 没人在用旧快照了才真正删除
+  }
+  current_cost_constants = new_cc;
+  mysql_mutex_unlock(&LOCK_cost_const);
+}
+```
+
+查询开始时会再 `inc_ref_count()` 拿一份自己的引用（`Cost_model_server`/`Cost_model_table` 持有指针期间），查询结束才 `dec_ref_count()`。⇒ `FLUSH OPTIMIZER_COSTS` 执行瞬间，**正在优化中的查询仍持有旧快照的一份引用**，旧对象不会被提前释放；新查询从下一次取快照起用新值。这是整篇"代价常量运行期可配"最终落地的并发安全手段。
+
+- 配置用法：`UPDATE mysql.server_cost SET cost_value=X WHERE cost_name='row_evaluate_cost';` + `FLUSH OPTIMIZER_COSTS`（`cost_value=NULL` 表示退回默认）
+- 值校验：`value <= 0.0` → `INVALID_COST_VALUE`（1.3 节 `Server_cost_constants::set` 已贴码）；`storage_category >= MAX_STORAGE_CLASSES` → `INVALID_DEVICE_TYPE`
+- `MAX_STORAGE_CLASSES = 1`（`opt_costconstants.h` 注释原文"当前没有办法知道一张表存在哪种存储设备上"）——`engine_cost.device_type` 这一主键列目前只能填 `0`，设备类型维度是预留未启用的扩展点
 
 ---
 
@@ -3915,7 +4144,7 @@ double EstimateSelectivity(THD *thd, Item *condition, string *trace) {
 |---|---|
 | `:5427` | `HavingCondition`：`filter_path.set_num_output_rows(root_path->num_output_rows() * EstimateSelectivity(...))` |
 | `:6246` | 构造 `Predicate p`：`p.selectivity = EstimateSelectivity(thd, eq_item, trace)`（含子查询提升出的等值谓词） |
-| `:6327` | `CreateJoinEdges()` 对 `edge.expr->equijoin_conditions` 逐个算 |
+| `:6327` | `CacheCostInfoForJoinConditions()` 对 `edge.expr->equijoin_conditions` 逐个算 |
 | `:6353` | 同函数对 `edge.expr->join_conditions`（非等值 join 条件）算 |
 
 多个候选取**最大值**（最不 selective）的原因：宁可高估行数——高估导致保守但安全的计划，低估会导致 nested loop 灾难。

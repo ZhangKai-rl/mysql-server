@@ -462,6 +462,348 @@ row_log_free(log);
 
 ---
 
+### ★ 真正建树：`dict_create_index_tree_in_mem()`
+
+`dict0crea.cc:390-452`（完整）——★ 它同时解释了"FTS 索引为什么没有 B-tree"与
+一条上游自己承认的风险：
+
+```c
+/** Creates an index tree for the index if it is not a member of a cluster.
+@param[in,out]  index   InnoDB index object
+@param[in,out]  trx     transaction
+@return DB_SUCCESS or DB_OUT_OF_FILE_SPACE */
+dberr_t dict_create_index_tree_in_mem(dict_index_t *index, trx_t *trx) {
+  mtr_t mtr;
+  ulint page_no = FIL_NULL;
+
+  ut_ad(!dict_sys_mutex_own());
+
+  DBUG_EXECUTE_IF("ib_dict_create_index_tree_fail", return (DB_OUT_OF_MEMORY););
+
+  if (index->type == DICT_FTS) {
+    /* FTS index does not need an index tree */
+    return (DB_SUCCESS);
+  }
+
+  const bool missing =
+      index->table->ibd_file_missing || dict_table_is_discarded(index->table);
+
+  if (missing) {
+    index->page = FIL_NULL;
+    index->trx_id = trx->id;
+
+    return (DB_SUCCESS);
+  }
+
+  mtr_start(&mtr);
+
+  if (index->table->is_temporary()) {
+    mtr_set_log_mode(&mtr, MTR_LOG_NO_REDO);
+  }
+
+  dberr_t err = DB_SUCCESS;
+
+  page_no = btr_create(index->type, index->space, index->id, index, &mtr);
+
+  index->page = page_no;
+  index->trx_id = trx->id;
+
+  mtr_commit(&mtr);
+  if (page_no == FIL_NULL) {
+    err = DB_OUT_OF_FILE_SPACE;
+  } else {
+    /* FIXME: Now writing ddl log after the index has been created,
+    so if server crashes before the redo log gets persisted,
+    there is no way to find the resources(two segments, etc.)
+    allocated to this index. Since this is a rare case, living
+    with it is acceptable */
+    /* FIXME: if it's part of CREATE TABLE, and file_per_table is
+    true, skip ddl log, because during rollback, the whole
+    tablespace would be dropped */
+
+    /* During upgrade, etc., the log_ddl may haven't been
+    initialized and we don't need to write DDL logs too.
+    This can only happen for CREATE TABLE. */
+    if (log_ddl != nullptr) {
+      err = log_ddl->write_free_tree_log(trx, index, false);
+    }
+  }
+
+  return (err);
+}
+```
+
+/* 【注】★ 四点：
+   ① **FTS 索引不建树**——`index->type == DICT_FTS` 直接返回 `DB_SUCCESS`。
+      全文索引的全部内容在那 6 张倒排分区表里，聚簇索引上确实没有任何"树"。
+   ② `ibd_file_missing` 或表被 discard 时也不建（`page = FIL_NULL`），只记 trx_id。
+   ③ 临时表用 `MTR_LOG_NO_REDO`——**临时表的 DDL 不记 redo**。
+   ④ ★★ 那两条 **FIXME 是上游自己承认的崩溃窗口**：ddl log 是在索引**建好之后**
+      才写的，如果在这之前崩溃，为该索引分配的两个 segment 就成了"没人知道的孤儿"。
+      上游的判断是"rare case，可以接受"。
+      `log_ddl != nullptr` 的判断则是因为升级等场景 DDL log 子系统可能还没初始化。 */
+
+### ★ row log：online DDL 的核心（并发 DML 怎么被记下来）
+
+#### 写入侧：`row_log_online_op()`
+
+`row0log.cc:279-407`（节选核心段）：
+
+```c
+/** Logs an operation to a secondary index that is (or was) being created. */
+void row_log_online_op(
+    dict_index_t *index,   /*!< in/out: index, S or X latched */
+    const dtuple_t *tuple, /*!< in: index tuple */
+    trx_id_t trx_id)       /*!< in: transaction ID for insert,
+                           or 0 for delete */
+{
+  ...
+  ut_ad(!index->is_clustered());
+
+  if (index->is_corrupted()) {
+    return;
+  }
+
+  ut_ad(dict_index_is_online_ddl(index));
+
+  /* Compute the size of the record. This differs from ddl::buf_encode(),
+  because here we do not encode extra_size+1 (and reserve 0 as the
+  end-of-chunk marker). */
+
+  /* Secondary index, version doesn't matter */
+  size = rec_get_serialize_size(index, tuple->fields, tuple->n_fields, nullptr,
+                                &extra_size, MAX_ROW_VERSION);
+  ...
+  log = index->online_log;
+  mutex_enter(&log->mutex);
+
+  if (trx_id > log->max_trx) {
+    log->max_trx = trx_id;
+  }
+
+  if (!row_log_block_allocate(log->tail)) {
+    log->error = DB_OUT_OF_MEMORY;
+    goto err_exit;
+  }
+
+  ut_ad(log->tail.bytes < srv_sort_buf_size);
+  avail_size = srv_sort_buf_size - log->tail.bytes;
+
+  if (mrec_size > avail_size) {
+    b = log->tail.buf;
+  } else {
+    b = log->tail.block + log->tail.bytes;
+  }
+
+  if (trx_id != 0) {
+    *b++ = ROW_OP_INSERT;
+    trx_write_trx_id(b, trx_id);
+    b += DATA_TRX_ID_LEN;
+  } else {
+    *b++ = ROW_OP_DELETE;
+  }
+
+  if (extra_size < 0x80) {
+    *b++ = (byte)extra_size;
+  } else {
+    ut_ad(extra_size < 0x8000);
+    *b++ = (byte)(0x80 | (extra_size >> 8));
+    *b++ = (byte)extra_size;
+  }
+
+  rec_serialize_dtuple(b + extra_size, index, tuple->fields, tuple->n_fields,
+                       nullptr, MAX_ROW_VERSION);
+```
+
+/* 【注】★ 记录体的二进制布局：
+   `[1B op][6B trx_id（仅 INSERT）][1~2B extra_size][序列化后的记录]`。
+   `ROW_OP_INSERT` / `ROW_OP_DELETE` 只有两种——**没有 UPDATE**，
+   因为二级索引的 update 就是"删旧 + 插新"两条。
+   ★ 缓冲区是**定长 `srv_sort_buf_size`（1MB）一块**，写不下就落临时文件。 */
+
+**调用侧的开关**（`row0log.ic:48-74`）——只有 `ONLINE_INDEX_CREATION` 才记：
+
+```c
+static inline bool row_log_online_op_try(dict_index_t *index,
+                                         const dtuple_t *tuple,
+                                         trx_id_t trx_id) {
+  ut_ad(rw_lock_own_flagged(dict_index_get_lock(index),
+                            RW_LOCK_FLAG_S | RW_LOCK_FLAG_X | RW_LOCK_FLAG_SX));
+
+  switch (dict_index_get_online_status(index)) {
+    case ONLINE_INDEX_COMPLETE:
+      /* This is a normal index. Do not log anything.
+      The caller must perform the operation on the
+      index tree directly. */
+      return (false);
+    case ONLINE_INDEX_CREATION:
+      /* The index is being created online. Log the
+      operation. */
+      row_log_online_op(index, tuple, trx_id);
+      break;
+    case ONLINE_INDEX_ABORTED:
+    case ONLINE_INDEX_ABORTED_DROPPED:
+      /* The index was created online, but the operation was
+      aborted. Do not log the operation and tell the caller
+      to skip the operation. */
+      break;
+  }
+
+  return (true);
+}
+```
+
+/* 【注】★ 返回值 `false` 表示"这是个正常索引，**调用方要自己去改索引树**"；
+   返回 `true` 表示"已记进 row log，**调用方别直接改树**"。
+   这是 online DDL 与常规 DML 路径在**同一个函数里**分流的地方。 */
+
+三个 DML 入口都走它：`row0ins.cc:2859`（insert）、`row0uins.cc:198`（delete-mark）、
+`row0umod.cc:428/628`（update 的删/插两侧）。
+
+#### 结构：`row_log_t`
+
+★ 定义在 **`row0log.cc:184-234`**（不是 `row0log.h`——头文件只有前向声明
+`struct row_log_t;`，见 `row0types.h:57`）。节选（已剔除本工作树的本地中文批注）：
+
+```c
+/** @brief Buffer for logging modifications during online index creation
+
+All modifications to an index that is being created will be logged by
+row_log_online_op() to this buffer.
+
+All modifications to a table that is being rebuilt will be logged by
+row_log_table_delete(), row_log_table_update(), row_log_table_insert()
+to this buffer.
+
+When head.blocks == tail.blocks, the reader will access tail.block
+directly. When also head.bytes == tail.bytes, both counts will be
+reset to 0 and the file will be truncated. */
+struct row_log_t {
+  /** File descriptor */
+  ddl::Unique_os_file_descriptor file;
+
+  /** Mutex protecting error, max_trx and tail */
+  ib_mutex_t mutex;
+
+  /** Map of page numbers of off-page columns that have been freed during
+  table-rebuilding ALTER TABLE (row_log_table_*); protected by index->lock
+  X-latch only */
+  page_no_map *blobs;
+
+  /** Table that is being rebuilt, or NULL when this is a secondary index that
+  is being created online */
+  dict_table_t *table;
+  ...
+  /** Error that occurred during online table rebuild */
+  dberr_t error;
+
+  /** Biggest observed trx_id in row_log_online_op(); protected by mutex and
+  index->lock S-latch, or by index->lock X-latch only */
+  trx_id_t max_trx;
+
+  /** writer context; protected by mutex and index->lock S-latch, or by
+  index->lock X-latch only */
+  row_log_buf_t tail;
+
+  /** Reader context; protected by MDL only; modifiable by
+  row_log_apply_ops() */
+  row_log_buf_t head;
+  ...
+};
+```
+
+/* 【注】★ 关键设计：`tail`（写）与 `head`（读）是**两个独立游标**，
+   各有 `blocks`/`bytes` 计数。当两者追平（`head.blocks == tail.blocks &&
+   head.bytes == tail.bytes`）说明**已全部回放**，计数归零并截断临时文件。
+   这就是"边写边回放"的实现——不需要等扫描结束才开始 apply。
+   ★ 另外注意 `row_log_t` **自身没有 max_size 成员**——上限由两个全局变量在写盘时判定：
+   `srv_sort_buf_size`（单块）与 `srv_online_max_size`（总量），块计数器是 `tail.blocks`。 */
+
+块分配（`row0log.cc:252-277`）——★ 用的是 **large page**：
+
+```c
+[[nodiscard]] static bool row_log_block_allocate(row_log_buf_t &log_buf) {
+  DBUG_TRACE;
+  if (log_buf.block == nullptr) {
+    DBUG_EXECUTE_IF("simulate_row_log_allocation_failure", return false;);
+
+    log_buf.block = static_cast<uint8_t *>(ut::malloc_large_page_withkey(
+        ut::make_psi_memory_key(mem_key_row_log_buf), srv_sort_buf_size,
+        ut::fallback_to_normal_page_t{}));
+
+    if (log_buf.block == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+```
+
+#### 回放侧：`row_log_apply()`
+
+`row0log.cc:3791-3843`（完整）：
+
+```c
+dberr_t row_log_apply(const trx_t *trx, dict_index_t *index,
+                      struct TABLE *table, Alter_stage *stage) {
+  dberr_t error;
+  row_log_t *log;
+  ddl::Dup dup = {index, table, nullptr, 0};
+  DBUG_TRACE;
+
+  ut_ad(dict_index_is_online_ddl(index));
+  ut_ad(!index->is_clustered());
+
+  stage->begin_phase_log_index();
+
+  log_free_check();
+
+  rw_lock_x_lock(dict_index_get_lock(index), UT_LOCATION_HERE);
+
+  if (!index->table->is_corrupted()) {
+    error = row_log_apply_ops(trx, index, &dup, stage);
+  } else {
+    error = DB_SUCCESS;
+  }
+
+  if (error != DB_SUCCESS) {
+    ut_a(!dict_table_is_discarded(index->table));
+    /* We set the flag directly instead of
+    invoking dict_set_corrupted() here,
+    because the index is not "public" yet. */
+    index->type |= DICT_CORRUPT;
+    index->table->drop_aborted = true;
+
+    dict_index_set_online_status(index, ONLINE_INDEX_ABORTED);
+  } else {
+    ut_ad(dup.m_n_dup == 0);
+    dict_index_set_online_status(index, ONLINE_INDEX_COMPLETE);
+  }
+
+  log = index->online_log;
+  index->online_log = nullptr;
+  rw_lock_x_unlock(dict_index_get_lock(index));
+
+  row_log_free(log);
+
+  return error;
+}
+```
+
+唯一调用点（`ddl0builder.cc:1971-1975`）——建索引扫描完之后：
+
+```c
+    DEBUG_SYNC(m_ctx.thd(), "row_log_apply_before");
+
+    err = row_log_apply(m_ctx.m_trx, m_index, m_ctx.m_table, m_local_stage);
+
+    DEBUG_SYNC(m_ctx.thd(), "row_log_apply_after");
+```
+
+/* 【注】★ 回放是**持 X-latch 单线程**做的，且回放完才把状态推进到
+   `ONLINE_INDEX_COMPLETE`——这就是「为什么 online DDL 仍需要短暂的排他窗口」的代码答案：
+   排他不在扫描阶段，而在**回放 row log 这一段**。 */
+
 ### 索引的销毁与变更
 
 #### DROP INDEX：三段式（标记 → 日志 → post_ddl 释放）
@@ -612,6 +954,151 @@ enum class Log_Type : uint32_t {
 - **`ADD/DROP PRIMARY KEY`**：触发 rebuild（整表重建 + 所有二级索引重建，因为二级索引叶子里存的是 PK 值）。`same_pk=false` 时 row log 要记录完整旧 PK + `DB_TRX_ID`/`DB_ROLL_PTR`，回放开销更大。优化：若新旧 PK 顺序一致（`innobase_pk_order_preserved`），聚簇索引可**跳过文件排序**（`skip_pk_sort`）。
 
 ---
+
+### ★ 删 FTS 索引：6 张分区表 + 5 张公共表分开删
+
+`fts_drop_index_tables()`（`fts0fts.cc:1476-1507`）——**只删 6 张分区表**：
+
+```c
+/** Since we do a horizontal split on the index table, we need to drop
+all the split tables.
+@param[in]      trx             transaction
+@param[in]      index           fts index
+@param[out]     aux_vec         dropped table names vector
+@return DB_SUCCESS or error code */
+dberr_t fts_drop_index_tables(trx_t *trx, dict_index_t *index,
+                              aux_name_vec_t *aux_vec) {
+  ulint i;
+  fts_table_t fts_table;
+  dberr_t error = DB_SUCCESS;
+
+  FTS_INIT_INDEX_TABLE(&fts_table, nullptr, FTS_INDEX_TABLE, index);
+
+  for (i = 0; i < FTS_NUM_AUX_INDEX; ++i) {
+    dberr_t err;
+    char table_name[MAX_FULL_NAME_LEN];
+
+    fts_table.suffix = fts_get_suffix(i);
+
+    fts_get_table_name(&fts_table, table_name);
+
+    err = fts_drop_table(trx, table_name, aux_vec);
+
+    /* We only return the status of the last error. */
+    if (err != DB_SUCCESS && err != DB_FAIL) {
+      error = err;
+    }
+  }
+
+  return (error);
+}
+```
+
+5 张公共表由 `fts_drop_common_tables()` 删，统一入口 `fts_drop_tables()`（`fts0fts.cc:1636-1657`）：
+
+```c
+dberr_t fts_drop_tables(trx_t *trx, dict_table_t *table,
+                        aux_name_vec_t *aux_vec) {
+  dberr_t error;
+  fts_table_t fts_table;
+
+  FTS_INIT_FTS_TABLE(&fts_table, nullptr, FTS_COMMON_TABLE, table);
+
+  error = fts_drop_common_tables(trx, &fts_table, aux_vec);
+
+  if (error == DB_SUCCESS) {
+    error = fts_drop_all_index_tables(trx, table->fts, aux_vec);
+  }
+
+  return (error);
+}
+```
+
+/* 【注】★ 顺序是**先公共表、后分区表**。且 `fts_drop_all_index_tables()` 会
+   遍历 `fts->indexes` **逐个 FTS 索引**删——所以一个表有多个全文索引时要删 6×N 张。 */
+
+调用点只有一处（删索引路径，`handler0alter.cc:3439-3446`）：
+
+```c
+    if (index->type & DICT_FTS) {
+      dberr_t err;
+
+      err = fts_drop_index_tables(trx, index, nullptr);
+
+      if (err != DB_SUCCESS) {
+        ret_err = err;
+```
+
+### ★ 字典缓存摘除：`dict_index_remove_from_cache()`
+
+对外是薄封装（`dict0dict.cc:2726-2731`）：
+
+```c
+/** Removes an index from the dictionary cache. */
+void dict_index_remove_from_cache(dict_table_t *table, /*!< in/out: table */
+                                  dict_index_t *index) /*!< in, own: index */
+{
+  dict_index_remove_from_cache_low(table, index, false);
+}
+```
+
+真正干活的是 `dict_index_remove_from_cache_low()`（`dict0dict.cc:2643-2724`，节选；
+★ 开头那段中文块注释是本工作树的本地批注，非上游）：
+
+```c
+  ut_ad(dict_sys_mutex_own());
+
+  /* No need to acquire the dict_index_t::lock here because
+  there can't be any active operations on this index (or table). */
+
+  if (index->online_log) {
+    ut_ad(index->online_status == ONLINE_INDEX_CREATION);
+    row_log_free(index->online_log);
+  }
+
+  btr_search_await_no_reference(table, index, !lru_evict);
+
+  rw_lock_free(&index->lock);
+
+  /* The index is being dropped, remove any compression stats for it. */
+  if (!lru_evict && DICT_TF_GET_ZIP_SSIZE(index->table->flags) &&
+      !index->table->discard_after_ddl) {
+    index_id_t id(index->space, index->id);
+    mutex_enter(&page_zip_stat_per_index_mutex);
+    page_zip_stat_per_index.erase(id);
+    mutex_exit(&page_zip_stat_per_index_mutex);
+  }
+
+  /* Remove the index from the list of indexes of the table */
+  UT_LIST_REMOVE(table->indexes, index);
+
+  /* Remove the index from affected virtual column index list */
+  if (dict_index_has_virtual(index)) {
+    ...
+  }
+
+  const auto size = mem_heap_get_size(index->heap);
+
+  ut_ad(!table->is_intrinsic());
+  ut_ad(dict_sys->size >= size);
+
+  dict_sys->size -= size;
+
+  dict_mem_index_free(index);
+```
+
+/* 【注】★ 这就是「DROP INDEX 是三段式延迟释放」里**最后一段**的实体。三件事按顺序做：
+   ① 若还在建索引（`online_log != nullptr`）先释放 row log；
+   ② **`btr_search_await_no_reference()`** ——★ 等 AHI 对该索引的引用全部归零，
+      这就是"AHI 会让 DROP INDEX 变慢"的原因（对应前文
+      `innodb_adaptive_hash_index=OFF` 让延迟释放更快）；
+   ③ 从表的索引链表摘除 + 从虚拟列的索引列表摘除 + 归还 `dict_sys->size`。
+   ★ 注意它**不在这里删 B-tree 页**——页的回收另有路径。 */
+
+★ `row_merge_read_clustered_index()` **在本树不存在**：全仓仅 1 处命中且是注释
+（`srv0srv.h:853` 的 P_S stage 说明，5.7 遗留未清理），`row0merge.cc` 中 0 命中。
+8.0 的"扫描聚簇索引"真名是 `Loader::scan_and_build_indexes()`（`ddl0loader.cc:402`）
+与 `Parallel_cursor::scan()`（`ddl0par-scan.cc:96`）。
 
 ### 索引的重建
 
@@ -1122,6 +1609,178 @@ static const char *innodb_stats_method_names[] = {
 | `mrr` / `mrr_cost_based` / `batched_key_access` | 回表相关（MRR / BKA） |
 
 > ⚠️ 源码一处小不一致：`optimizer_switch_names[]` 数组里有 `use_invisible_indexes`，但 `sys_vars.cc:3479-3487` 的对外注释串里**漏写了**它。
+
+### ★ 索引 DDL 变量的注册原文
+
+★ 注意：InnoDB 插件变量在源码里写作**不带 `innodb_` 前缀**的形式（前缀由 `MYSQL_SYSVAR_*` /
+`MYSQL_THDVAR_*` 宏自动拼接）。下面按源码原样摘录。
+
+**`innodb_online_alter_log_max_size`**（`ha_innodb.cc:22541-22544`，C 变量 `srv_online_max_size`）：
+
+```c
+static MYSQL_SYSVAR_ULONGLONG(
+    online_alter_log_max_size, srv_online_max_size, PLUGIN_VAR_RQCMDARG,
+    "Maximum modification log file size for online index creation", nullptr,
+    nullptr, 128 << 20, 65536, ~0ULL, 0);
+```
+
+```c
+/** Maximum modification log file size for online index creation */
+unsigned long long srv_online_max_size;
+```
+
+**`innodb_ddl_threads` / `innodb_ddl_buffer_size`** —— ★ 两者都是 **`MYSQL_THDVAR_ULONG`（会话级）**，不是全局：
+
+```c
+static MYSQL_THDVAR_ULONG(ddl_threads, PLUGIN_VAR_RQCMDARG,
+                          "Maximum number of threads to use for  DDL.", nullptr,
+                          nullptr, 4, /* Default. */
+                          1,          /* Minimum. */
+                          64, 0);     /* Maximum. */
+```
+
+```c
+static MYSQL_THDVAR_ULONG(ddl_buffer_size, PLUGIN_VAR_RQCMDARG,
+                          "Maximum size of memory to use (in bytes) for DDL.",
+                          nullptr, nullptr, 1048576, /* Default. */
+                          65536,                     /* Minimum. */
+                          4294967295, 0);            /* Maximum. */
+```
+
+读取入口：
+
+```c
+ulong thd_ddl_buffer_size(THD *thd) { return THDVAR(thd, ddl_buffer_size); }
+size_t thd_ddl_threads(THD *thd) noexcept { return THDVAR(thd, ddl_threads); }
+```
+
+**`innodb_sort_buffer_size`**（`ha_innodb.cc:22536-22539`）——★ **只读**，且它**同时是 row log 的单块大小**：
+
+```c
+static MYSQL_SYSVAR_ULONG(sort_buffer_size, srv_sort_buf_size,
+                          PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                          "Memory buffer size for index creation", nullptr,
+                          nullptr, 1048576, 65536, 64 << 20, 0);
+```
+
+**`innodb_fill_factor`**（`ha_innodb.cc:22477-22479`）：
+
+```c
+static MYSQL_SYSVAR_LONG(fill_factor, ddl::fill_factor, PLUGIN_VAR_RQCMDARG,
+                         "Percentage of B-tree page filled during bulk insert",
+                         nullptr, nullptr, 100, 10, 100, 0);
+```
+
+**`innodb_tmpdir` / `innodb_parallel_read_threads`** —— ★ 也都是 **THDVAR（会话级）**：
+
+```c
+static MYSQL_THDVAR_STR(tmpdir, PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_MEMALLOC,
+                        "Directory for temporary non-tablespace files.",
+                        innodb_tmpdir_validate, nullptr, nullptr);
+```
+
+```c
+static MYSQL_THDVAR_ULONG(parallel_read_threads, PLUGIN_VAR_RQCMDARG,
+                          "Number of threads to do parallel read.", nullptr,
+                          nullptr, 4,                   /* Default. */
+                          1,                            /* Minimum. */
+                          Parallel_reader::MAX_THREADS, /* Maximum. */
+                          0);
+```
+
+/* 【注】★ 三个容易记错的点：
+   ① **`innodb_ddl_threads` / `innodb_ddl_buffer_size` / `innodb_tmpdir` /
+      `innodb_parallel_read_threads` 都是会话级**（THDVAR），不是 GLOBAL——
+      所以调优只影响当前会话，写进配置文件对已存在连接无效；
+      而 `online_alter_log_max_size` / `fill_factor` 是全局 SYSVAR。
+   ② `innodb_sort_buffer_size` 是 **`PLUGIN_VAR_READONLY`**，改它必须重启；
+      同时它是 row log 的单块大小（见后文），二者绑定。
+   ③ `innodb_fill_factor` 默认 **100**（页填满），范围 10~100——
+      它是"bulk insert（建索引）时页填多满"，不是日常插入的填充率。 */
+
+### ★ 「超限 = 本次 DDL 失败」的代码依据
+
+三处判定 + 一个错误码：
+
+**（1）建二级索引路径**（`row0log.cc:361-398`）——写满一块要落盘时检查总量：
+
+```c
+  if (mrec_size >= avail_size) {
+    dberr_t err;
+    IORequest request(IORequest::ROW_LOG | IORequest::WRITE);
+    const os_offset_t byte_offset =
+        (os_offset_t)log->tail.blocks * srv_sort_buf_size;
+
+    if (byte_offset + srv_sort_buf_size >= srv_online_max_size) {
+      goto write_failed;
+    }
+    ...
+    log->tail.blocks++;
+    if (err != DB_SUCCESS) {
+    write_failed:
+      /* We set the flag directly instead of
+      invoking dict_set_corrupted() here,
+      because the index is not "public" yet. */
+      index->type |= DICT_CORRUPT;
+    }
+```
+
+**（2）rebuild 表路径**（`row0log.cc:464-495`）——写的是 `DB_ONLINE_LOG_TOO_BIG`：
+
+```c
+    if (byte_offset + srv_sort_buf_size >= srv_online_max_size) {
+      goto write_failed;
+    }
+    ...
+    write_failed:
+      log->error = DB_ONLINE_LOG_TOO_BIG;
+```
+
+**（3）回放阶段**（`row0log.cc:3766-3782`）——把 `DB_INDEX_CORRUPT` 翻译成"日志太大"：
+
+```c
+    case DB_INDEX_CORRUPT:
+      if (((os_offset_t)index->online_log->tail.blocks + 1) *
+              srv_sort_buf_size >=
+          srv_online_max_size) {
+        /* The log file grew too big. */
+        error = DB_ONLINE_LOG_TOO_BIG;
+      }
+      [[fallthrough]];
+    default:
+      /* We set the flag directly instead of
+      invoking dict_set_corrupted() here,
+      because the index is not "public" yet. */
+      index->type |= DICT_CORRUPT;
+```
+
+错误码与文案：
+
+```c
+  /** Modification log grew too big during online index creation */
+  DB_ONLINE_LOG_TOO_BIG,
+```
+
+```c
+    case DB_ONLINE_LOG_TOO_BIG:
+      return ("Log size exceeded during online index creation");
+```
+
+变成用户可见的 MySQL 报错（`handler0alter.cc:6294-6299`）：
+
+```c
+      case DB_ONLINE_LOG_TOO_BIG:
+        assert(ctx->online);
+        my_error(ER_INNODB_ONLINE_LOG_TOO_BIG, MYF(0),
+                 get_error_key_name(m_prebuilt->trx->error_key_num,
+                                    ha_alter_info, m_prebuilt->table));
+        break;
+```
+
+/* 【注】★ 那段反复出现的注释 `We set the flag directly instead of invoking
+   dict_set_corrupted() here, because the index is not "public" yet` 解释了
+   **为什么是直接改 `index->type |= DICT_CORRUPT`**：索引还没公开，
+   走 `dict_set_corrupted()` 的全套流程既无必要也会误伤。 */
 
 ---
 

@@ -450,6 +450,114 @@ void binlog::Binlog_recovery::add_external_xid(std::string const &query,
 | `Query_log_event` "XA COMMIT ..." | `COMMITTED` |
 | `Query_log_event` "XA ROLLBACK ..." | `ROLLEDBACK` |
 
+#### 4.5.4 `XA ROLLBACK` 的 binlog 全流程：写什么、何时写、何时不写
+
+**裁决"写不写"的唯一函数是 `MYSQL_BIN_LOG::write_xa_to_cache()`（`sql/binlog.cc`）**，硬前提是 `XID_STATE::is_binlogged()`——即 `XA PREPARE` 时该事务确实写过 binlog（`MYSQL_BIN_LOG::commit()` 中 `is_loggable_xa_prepare()` 时 `set_binlogged()`）：
+
+```cpp
+int MYSQL_BIN_LOG::write_xa_to_cache(THD *thd) {
+  assert(thd->lex->sql_command == SQLCOM_XA_COMMIT ||
+         thd->lex->sql_command == SQLCOM_XA_ROLLBACK);
+  if (get_xa_opt(thd) == XA_ONE_PHASE) return 0;
+  auto xid_state = thd->get_transaction()->xid_state();
+  if (!xid_state->is_binlogged())
+    return 0;  // nothing was really logged at prepare  ★ 未 binlog 过 ⇒ 不写
+  if (thd->is_error() && DBUG_EVALUATE_IF("simulate_xa_rm_error", 0, 1))
+    return 0;  // don't binlog if there are some errors.
+  ...
+  oss << "XA " << (SQLCOM_XA_COMMIT ? "COMMIT" : "ROLLBACK") << " " << *xid_to_write;
+  Query_log_event qinfo(thd, query.data(), query.length(), false, true, true, 0, false);
+  return this->write_event(&qinfo);
+}
+```
+
+回滚主流程在 `MYSQL_BIN_LOG::rollback()`（`sql/binlog.cc`）——注意它是 **`TC_LOG::rollback` 虚函数的实现**（`MYSQL_BIN_LOG : public TC_LOG`，`sql/binlog.h`），binlog 开启时 `tc_log == &mysql_bin_log`，因此**普通 ROLLBACK 与 XA ROLLBACK 都会进这里**，靠 `is_xa_rollback()`（`sql_command == SQLCOM_XA_ROLLBACK`，`sql/xa.cc`）分流：
+
+```cpp
+if (is_xa_rollback(thd)) {
+  auto xs = thd->get_transaction()->xid_state();
+  is_empty = !xs->is_binlogged();
+  if ((error = this->write_xa_to_cache(thd)) != 0) goto end;   // XA ROLLBACK 事件入 stmt_cache
+  cache_mngr = thd_get_cache_mngr(thd);
+} else if (thd->lex->sql_command != SQLCOM_ROLLBACK_TO_SAVEPOINT)
+  if ((error = trx_coordinator::rollback_in_engines(thd, all))) goto end;   // ★ XA 分支刻意推迟引擎回滚
+...
+if (ending_trans(thd, all)) {
+  if (trans_cannot_safely_rollback(thd)) {
+    // trx_cache.cannot_rollback()：含非事务表/临时表变更且 SBR ⇒ 不能截断
+    std::string query{"ROLLBACK"};
+    if (is_xa_rollback(thd)) { /* XA_IDLE 态：XA END 后未 PREPARE */ ... query = "XA ROLLBACK <xid>"; }
+    Query_log_event end_evt(thd, query.data(), query.length(), true, false, true, 0, true);
+    error = thd->lex->sql_command != SQLCOM_XA_ROLLBACK
+                ? cache_mngr->trx_cache.finalize(thd, &end_evt)
+                : cache_mngr->trx_cache.finalize(thd, &end_evt, xs);   // 变更 + 回滚语句一起 flush
+    stuff_logged = true;
+  } else {
+    cache_mngr->trx_cache.truncate(thd, all);   // ★ 被回滚的 DML 内容全部丢弃，不进 binlog
+  }
+}
+...
+if ((error == 0 && stuff_logged) || cache_mngr->has_incident()) {
+  ...
+  error = ordered_commit(thd, all, /* skip_commit */ true);   // XA ROLLBACK 事件落盘，但不对引擎 commit
+  if (!error && is_xa_rollback(thd))
+    (void)RUN_HOOK(transaction, after_commit, (thd, all));    // 注释：XA ROLLBACK "did log a transaction to the binary log"
+}
+...
+if (!error && !stuff_logged && is_xa_rollback(thd)) {
+  // 缓存为空（如 XA END 后直接 XA ROLLBACK），BGC 未发生 ⇒ 在此兜底回滚引擎 + 处理 GTID
+  error = trx_coordinator::rollback_in_engines(thd, all);
+  if (is_empty && !thd->slave_thread) gtid_state->update_on_rollback(thd);
+  else { gtid_state->update_on_commit(thd); ... }             // 非空 ⇒ XA ROLLBACK 事件作为独立事务消耗 GTID
+}
+```
+
+引擎侧回滚发生得更晚：`MYSQL_BIN_LOG::commit()` 尾部调用 `finish_transaction_in_engines()`（`sql/binlog.cc` 匿名 namespace）：
+
+```cpp
+void finish_transaction_in_engines(THD *thd, bool all, bool run_after_commit) {
+  if (thd->get_transaction()->m_flags.commit_low) {
+    if (trx_coordinator::commit_in_engines(thd, all, run_after_commit)) ...
+  } else if (is_xa_rollback(thd)) {
+    if (trx_coordinator::rollback_in_engines(thd, all)) ...   // ★ 先 binlog、后引擎回滚
+  }
+}
+```
+
+★ **时序为什么必须"binlog 先行"**：若先回滚 InnoDB 再写 binlog，中途崩溃会让主库在 binlog 里看不到回滚记录，重启后把已回滚的事务错误地恢复成悬挂的 prepared 事务；反过来先写 binlog，主库恢复时扫描到 `XA ROLLBACK` 事件即可对 prepared 事务执行 `rollback_by_xid()`。这正是 4.5.3 恢复态映射里 `ROLLEDBACK` 的来源。
+
+★ 与普通事务的对照：普通 `ROLLBACK` 从不写 binlog（trx cache 直接 truncate，除非 `cannot_safely_rollback` 时补写一条 `Query_log_event("ROLLBACK")`）；XA ROLLBACK 因为第二阶段裁决既要复制给从库、又要作为崩溃恢复的裁决依据，才会写成事件。
+
+★ 易混点：binlog handlerton 的 `binlog_rollback()` 回调（`sql/binlog.cc`）只处理 `SQLCOM_ROLLBACK_TO_SAVEPOINT`，注释明写 "not used for normal rollback since `MYSQL_BIN_LOG::rollback` is called in that case"——普通/XA 回滚的 binlog 处理都在 tc_log 层，不经过 handlerton 回调。
+
+完整调用栈（attached）：
+
+```
+Sql_cmd_xa_rollback::execute()                          sql/xa/sql_xa_rollback.cc
+└─ trans_xa_rollback()
+   └─ process_attached_xa_rollback()      // 状态∈{XA_PREPARED,XA_IDLE}；MDL_key::COMMIT IX（与 FTWRL 互斥）
+      └─ xa_trans_force_rollback()        // sql/xa.cc
+         └─ ha_rollback_trans(thd,true)   // sql/handler.cc
+            └─ tc_log->rollback()         // tc_log == &mysql_bin_log
+               └─ MYSQL_BIN_LOG::rollback()
+                  ├─ write_xa_to_cache()  → Query_log_event("XA ROLLBACK <xid>") 入 stmt_cache
+                  ├─ trans_cannot_safely_rollback()? → trx_cache.finalize() : trx_cache.truncate()
+                  ├─ ordered_commit(skip_commit=true)            // 事件落盘（BGC）
+                  └─ finish_transaction_in_engines() → rollback_in_engines() → InnoDB 回滚
+```
+
+detached 路径（`xa_detach_on_prepare=ON` 后主流）只在入口不同：`process_detached_xa_rollback()` 直接 `tc_log->rollback(thd, true)`（`sql/xa/sql_xa_rollback.cc`），随后进入同一个 `MYSQL_BIN_LOG::rollback()`。
+
+按状态分场景汇总：
+
+| 场景 | `is_binlogged()` | binlog 写了什么 |
+| --- | --- | --- |
+| PREPARE 过且 binlog 过 | `true` | `Query_log_event("XA ROLLBACK <xid>")`，独立事务消耗一个 GTID |
+| 同上 + 不可安全回滚变更 | `true` | trx cache 不截断，末尾追加 `XA ROLLBACK <xid>` 事件整体 finalize |
+| `XA END` 后未 PREPARE 直接 ROLLBACK（`XA_IDLE`） | `false` | 不写，直接回滚引擎 + `update_on_rollback()` |
+| PREPARE 过但只读/无变更 | `false` | 不写 |
+| RM 单方面回滚（死锁/超时 → `XA_ROLLBACK_ONLY`） | — | 不写（InnoDB 内部行为，需用户显式 `XA ROLLBACK` 才写事件） |
+
 ### 4.6 `XA COMMIT` / `XA ROLLBACK`：attached 与 detached 两条路
 
 判据只有一句——`xid_state->has_same_xid(this->m_xid)`：

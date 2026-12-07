@@ -13,7 +13,7 @@
   - [3.2.1 字节流的实际编码](#321-字节流的实际编码)
   - [3.2.2 完整例子：SELECT a FROM t WHERE b=1](#322-一个完整例子select-a-from-t-where-b1)
   - [3.4 反解析：从字节流还原 DIGEST_TEXT](#34-反解析从字节流还原-digest_text)
-- [四、两条独立通道：token 流 vs QT_NORMALIZED_FORMAT](#四两条独立通道token-流-vs-qtnormalizedformat)
+- [四、两条独立通道：token 流 vs QT_NORMALIZED_FORMAT](#四两条独立通道token-流-vs-qt_normalized_format)
   - [4.1 第二条通道的实现](#41-第二条通道的实现itemprint-逐个吐-)
   - [4.2 两套通道的实际差异](#42-两套通道的实际差异)
   - [4.3 STATEMENT_DIGEST_TEXT() 走哪条](#43-statement_digest_text-走哪条--token-通道)

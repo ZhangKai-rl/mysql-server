@@ -16,6 +16,7 @@
     - [doublewrite](#doublewrite)
     - [redo log 的 I/O（归位）与各文件 I/O 总览](#redo-log-的-io归位与各文件-io-总览)
     - [server 层 I/O 全景](#server-层-io-全景)
+    - [并发写安全：谁在保证不互相踩](#并发写安全谁在保证不互相踩)
     - [其他文件 I/O](#其他文件-io)
   - 线程模型
     - [I/O 线程模型](#io-线程模型)
@@ -232,7 +233,7 @@ binlog 是**顺序追加、量小**，且组提交已经把 fsync 摊薄成"一�
 |------|------|
 | **O_DIRECT 要求对齐** | MySQL **不做运行时对齐校验**，而是靠分配器保证（`ut::aligned_alloc`）+ redo 侧的断言。所以 O_DIRECT 用错场景（如 tmpfs）只会 `EINVAL` 后告警回退 |
 | **AIO 并发度有上限** | 在途 I/O 数 = `innodb_write_io_threads × 8 × OS_AIO_N_PENDING_IOS_PER_THREAD`，默认 4 个线程**远远喂不饱现代 SSD/云盘** |
-| **fsync 失败即自杀** | `EIO` → `ib::fatal`（见[核心实现二](#核心实现二os_file-与-io-方式o_direct--o_sync--fsync)），这是故意的：不能带着可能的不一致继续跑 |
+| **fsync 失败即自杀** | `EIO` → `ib::fatal`（见[「os_file 与 I/O 方式」](#os_file-与-io-方式o_direct--o_sync--fsync)），这是故意的：不能带着可能的不一致继续跑 |
 | **I/O 没有超时** | `pwrite` / `fsync` / `io_getevents` 全部无限等待。本地盘坏会返回 EIO（快速崩溃），**云盘故障更常表现为 hang**（整实例挂起）。见 [★ 云盘上的 MySQL I/O](#-云盘上的-mysql-io) |
 
 ### 理论溯源
@@ -270,50 +271,104 @@ binlog 是**顺序追加、量小**，且组提交已经把 fsync 摊薄成"一�
 
 ### Linux 的三种 I/O 方式
 
-### 1. Buffered I/O：write 到 page cache，fsync 才落盘
+#### 1. Buffered I/O：write 只到 page cache，fsync 才落盘
 
-这是**默认**、也是最容易被误解的方式。关键点：**`write` 成功 ≠ 数据落盘**。
+**`write` 成功 ≠ 落盘**。默认方式，也是最容易被误解的。
 
 ```
 write(fd, buf, n)
-  │  用户态 buffer ──拷贝──▶ 内核 page cache（标记为 dirty page）
-  │  立即返回（此时数据只在内存，断电即丢）
+  │  copy_from_user → page cache（标记 dirty）→ 立即返回
   ▼
-fsync(fd)
-  │  把该文件的 dirty page 刷到磁盘，返回时数据已持久化
+writeback（kworker / bdi 异步）→ submit_bio → 块层 → 设备
   ▼
-  磁盘
+fsync(fd) → filemap_write_and_wait_range + 设备 cache flush
 ```
 
-- **优点**：write 快（只写内存）；OS 做**写合并**（write-back，多次小写合并成一次磁盘写）和**读预取**（readahead）；反复读能命中缓存。
-- **缺点**：数据页在内核 page cache 里存了一份，如果上层（InnoDB）又有一份自己的缓存，就是 **double buffering**（双重缓存），内存浪费一倍。
-- **持久化必须 fsync**：否则断电丢最近 N 秒的数据。这就是 `innodb_flush_log_at_trx_commit=1` 每次提交都要 fsync redo 的原因。
+- **优点**：写快（只到内存）；OS 做写合并、预读（readahead）、命中缓存。
+- **缺点**：与 InnoDB 的 BP 叠加 = **double buffering**（内存翻倍 + 一次多余拷贝）。
+- **写回顺序不可控**：dirty page 何时被刷、按什么顺序刷由内核决定（`dirty_ratio` / `dirty_background_ratio` 限流）。InnoDB 的 WAL 顺序不是靠 OS，而是靠"**先把 redo fsync 完，再 pwrite 数据页**"在 DB 层钉死的。
+- **并发**：`generic_file_write_iter()` 用 `inode_lock()`（`i_rwsem` **独占**）包住整个写，同一文件上的两次 buffered write **串行**。
 
-### 2. O_DIRECT：绕过 page cache
+#### 2. O_DIRECT：绕过 page cache，但**不等于**落盘
 
-用 `fcntl(fd, F_SETFL, O_DIRECT)` 打开文件，读写**直接落盘**，不经过 page cache。
+```
+pwrite(fd, buf, n, offset)  [O_DIRECT]
+  → VFS → 文件系统 direct I/O（iomap_dio_rw / ext4_dio_write_iter）
+  → 直接用用户页构造 bio → 块层 → 设备        （不经过 page cache）
+```
 
-- **优点**：省一次"page cache ↔ 用户态"拷贝，消除 double buffering，内存占用更可控；
-- **代价**：没有系统缓存兜底（重复读不快）；要求**地址对齐 + 长度对齐**（通常按扇区 512B/4K 对齐），InnoDB 为此准备了 `srv_page_size` 对齐的缓冲区；**tmpfs 不支持 O_DIRECT**（会 `EINVAL`）。
-
-源码（os0file.cc）：
+- **省一次拷贝**、消除 double buffering、避免 OS 写回抖动；
+- **要求 offset / length / buffer 按逻辑块对齐**（通常 512B/4K），否则 `EINVAL`；tmpfs 直接不支持（MySQL Bug#26662，`os_file_set_nocache()` 里专门写了这条注释）；
+- ★★ **写完仍在设备 write cache 里**，要持久化仍需 `fsync` / `fdatasync`（或打开时用 `O_DSYNC`）。"O_DIRECT = 落盘"是最常见的错误等式；
+- ★ **并发**：ext4/XFS 的 DIO 路径用 `inode_lock_shared()`，同一文件不同 offset 可以**真并发**——这才是 `innodb_write_io_threads` 能同时写一个 `.ibd` 的前提；
+- ★ 只在 `OS_DATA_FILE` / `OS_CLONE_DATA_FILE` / `OS_DBLWR_FILE` 上设置（`os_file_set_nocache()` 的 type 判断）——**redo log 仍是 buffered + fsync**，不是 O_DIRECT；
+- 若 `fcntl(F_SETFL, O_DIRECT)` 失败（如 tmpfs 的 `EINVAL`），只告警然后**继续用 buffered**（"continuing anyway"）。
 
 ```cpp
-#elif defined(O_DIRECT)
-  if (fcntl(fd, F_SETFL, O_DIRECT) == -1) { ... }  // 失败则告警后回退到 buffered
+/* os0file.cc：O_DIRECT 只作用于"随机访问的数据文件"，redo/undo 不在此列 */
+if ((type == OS_DATA_FILE || type == OS_CLONE_DATA_FILE || type == OS_DBLWR_FILE) &&
+    (srv_unix_file_flush_method == SRV_UNIX_O_DIRECT ||
+     srv_unix_file_flush_method == SRV_UNIX_O_DIRECT_NO_FSYNC)) {
+  os_file_set_nocache(file.m_file, name, mode_str);   // fcntl(F_SETFL, O_DIRECT)
+}
 ```
 
-### 3. O_DSYNC / O_SYNC：每次 write 同步
+写入用显式 offset，天然允许不同页并发；这是 `io_threads` 能真正并行落盘的前提：
 
-打开文件时带 `O_DSYNC`，每次 `write` 相当于"write + 落盘"原子完成，**不需要额外 fsync**。适合 redo log 这类"写了就要持久"的场景，省掉一次系统调用。缺点是不能利用 OS 写合并，每次写都落盘。
+```cpp
+ssize_t SyncFileIO::execute(const IORequest &request) {
+  if (request.is_read()) return pread(m_fh, m_buf, m_n, m_offset);
+  return pwrite(m_fh, m_buf, m_n, m_offset);   // ★ 显式 offset，不碰 fd 偏移
+}
+```
 
-三者对比：
+doublewrite 文件同样吃 `O_DIRECT`，所以它在 `O_DIRECT` 模式下**自己不再 fsync**：
 
-| 方式 | 经过 page cache | 持久化时机 | 系统调用 | 典型用途 |
-|------|----------------|-----------|---------|---------|
-| Buffered + fsync | 是 | fsync 时 | write + fsync | 数据文件（默认） |
-| O_DIRECT | 否 | 每次写直接落盘 | 对齐的 pread/pwrite | 数据文件（flush_method=O_DIRECT） |
-| O_DSYNC | 是（但 write 即刷） | 每次 write | 单次 write | redo log（flush_method=O_DSYNC） |
+```cpp
+/* buf0dblwr.cc：已绕过 page cache，省掉 dblwr 文件的 fsync 开销 */
+static bool is_fsync_required() noexcept {
+  return srv_unix_file_flush_method != SRV_UNIX_O_DIRECT &&
+         srv_unix_file_flush_method != SRV_UNIX_O_DIRECT_NO_FSYNC;
+}
+```
+
+#### 3. O_DSYNC / O_SYNC：每次 write 自带同步
+
+- `O_DSYNC`：写完同步数据（以及读取新数据所必需的元数据）；`O_SYNC`：连 mtime 等元数据一起。
+- 省掉单独一次 `fsync` 系统调用，代价是每次写都要等设备，无法利用写合并。
+- `innodb_flush_method=O_DSYNC` 就是让 redo 走这条路。
+
+| 方式 | 经过 page cache | 何时持久 | 并发（同文件不同 offset） | MySQL 用在哪 |
+|---|---|---|---|---|
+| Buffered + fsync | 是 | fsync 时 | **串行**（`i_rwsem` 独占） | 默认；server 层全部日志、redo |
+| O_DIRECT + fsync | 否 | fsync 时（写本身不保证） | **可并发**（`i_rwsem` 共享） | 数据文件、doublewrite |
+| O_DSYNC | 是（write 即刷） | 每次 write | 串行 | redo（`flush_method=O_DSYNC`） |
+
+#### 4. 原子性的上限是**扇区**，而这条保证来自设备、不是文件系统
+
+链路上只有三层，各管一段，谁都不"保证 4K/16K 原子"：
+
+| 层 | 保证 | **不**保证 |
+|---|---|---|
+| 设备（HDD / SSD FTL / NVMe） | **单个扇区或 FTL page 的写原子**（512B / 4K；NVMe 的 `AWUN`/`AWUPF` 可以更大） | 跨扇区原子 |
+| 文件系统（ext4/XFS） | 元数据经 journal **原子提交**；`data=ordered` 保证"数据块先于引用它的元数据落盘"；`rename` 原子 | **数据块的原子性**：默认模式下 4K/16K 数据块仍可能撕裂 |
+| 数据库（InnoDB） | 校验和**发现**撕裂；doublewrite **修复**；redo 512B 块自带 checksum | 设备撒谎 / 缓存不回写 |
+
+对应到 InnoDB 的三个常量与机制：
+
+```cpp
+/* os0file.h:193 + log0constants.h:297-306 —— redo 的"原子单位"就是 512B 块 */
+constexpr uint32_t OS_FILE_LOG_BLOCK_SIZE = 512;   // ★ 对齐扇区，块内自校验
+constexpr uint32_t LOG_BLOCK_HDR_SIZE     = 12;    // 块头：块号 + 数据长度 + 首记录偏移
+constexpr uint32_t LOG_BLOCK_TRL_SIZE     = 4;     // 块尾
+constexpr uint32_t LOG_BLOCK_CHECKSUM     = 4;     // 末 4B 是 checksum，撕裂即发现
+```
+
+- **页**：16KB + 首页/尾页校验和；`dblwr` 先写副本再写原位，恢复时 `dblwr::recv::load()` 用副本覆盖坏页；
+- **redo**：写以 512B 块为单位，尾巴撕裂的块校验不过 → 截断到最后一条完整记录；
+- **binlog**：event CRC32（`binlog_checksum`），启动扫描尾部、坏 event 截断。
+
+所以"文件系统怎么保证 4K 原子"——**它不保证**。ext4 `data=ordered` 只保证崩溃后不会出现"元数据指向垃圾块"，不保证那个块是新数据还是旧数据；`data=journal` 会把数据也写进 journal（有 journal checksum，事务要么整笔重放、要么整笔丢弃），代价是写放大；COW 文件系统（btrfs/ZFS）用"写新块 + 校验和"达到类似效果，但那是另一套机制。
 
 ## 核心实现
 
@@ -493,7 +548,7 @@ dberr_t fil_io(const IORequest &type, bool sync, const page_id_t &page_id,
 
 1. **地址映射**：`offset = page_no × page_size.physical`——**LBA 完全由 `page_no << 14` 决定**。这意味着页的随机性来自 `page_no`，与底层设备的物理布局无关（在云盘上，这层映射之后还要再做一次 LBA→chunk 的映射，MySQL 不知情）。
 2. **punch hole 决策（page compression）**：写操作且非压缩表且非 page 0 且文件系统支持打洞 → 打上 `PUNCH_HOLE` 与压缩算法。注意**排除 page 0**（页 0 是表空间头，不能被"打洞"成稀疏）。
-3. **加密注入**：`fil_io_set_encryption` 把密钥信息塞进 `IORequest`，真正的加密在更底层的 `os_file_encrypt_page` 做（见[核心实现九](#核心实现九压缩加密与-punch-hole)）。
+3. **加密注入**：`fil_io_set_encryption` 把密钥信息塞进 `IORequest`，真正的加密在更底层的 `os_file_encrypt_page` 做（见[「压缩、加密与 punch hole」](#压缩加密与-punch-hole)）。
 4. **下发**：`os_aio` 是同步/异步的分流点。
 
 #### AIO 模式的三选一
@@ -1084,7 +1139,7 @@ bool AIO::is_linux_native_aio_supported {
 > **在 8.0.39 中合并是启用状态的**——`os_aio_simulated_handler` 明确调用 `handler.merge`（`os0file.cc`），`SimulatedAIOHandler::merge` 的实现完整存在（`os0file.cc`），最多合并 `OS_AIO_MERGE_N_CONSECUTIVE`(64) 个。合并时的临时大缓冲用 `ut::aligned_alloc(len, UNIV_PAGE_SIZE)` 分配。
 > 这正是"外部材料必须回源码核实"的又一例证（月报的版本前提与 8.0.39 不同）。
 
-**槽位耗尽与 IBUF 独立数组**：模拟 AIO 下槽位耗尽是真实风险（请求要排队等空槽）。所以 ibuf 的读走**独立的 `s_ibuf` 数组 + 独立线程**——否则"ibuf merge 的读把槽位占满，导致 ibuf merge 自己等不到读完成"就死锁了（详见[核心实现一](#核心实现一文件与表空间层fil)）。
+**槽位耗尽与 IBUF 独立数组**：模拟 AIO 下槽位耗尽是真实风险（请求要排队等空槽）。所以 ibuf 的读走**独立的 `s_ibuf` 数组 + 独立线程**——否则"ibuf merge 的读把槽位占满，导致 ibuf merge 自己等不到读完成"就死锁了（详见[「文件与表空间层（fil）」](#文件与表空间层fil)）。
 
 #### 槽位数与并发上限
 
@@ -1942,6 +1997,168 @@ SQL 层的内部临时表是**三级降级**：
 
 ---
 
+### 并发写安全：谁在保证不互相踩
+
+**没有"文件锁"这一层。** `mysys` 的写入口 `my_write()` 内部零锁，它就是 `write()` 加重试循环；InnoDB 的 `os_file_write_page()` 同样零锁。并发安全全部由**调用方**提供，而且锁的粒度是"逻辑记录 / 页 / 阶段"，**不是文件**：
+
+#### ⓿ 文件系统只给了"字节级"的弱保证
+
+VFS/POSIX 与具体文件系统（ext4/XFS 等）**允许**多个写者同时打开同一文件写——`open()` 不获取任何排他锁，也不阻止第二个人打开。它提供的保证只有下面几条，全部停在"系统调用 / 字节"这一层：
+
+| 保证 | 精确边界 | MySQL 怎么用 |
+|---|---|---|
+| **多写者允许** | 无强制锁；`fcntl`/`flock` 只是**建议锁**（advisory），需要写者自觉遵守。Linux 5.14 起连 `CONFIG_MANDATORY_FILE_LOCKING` 都删了 | InnoDB 只用文件锁做**单实例互斥**（`os_file_lock()` 对数据文件 `F_SETLK` 加 `F_WRLCK`，Unix 下 `USE_FILE_LOCK` 生效），**并发 IO 完全不用文件锁**，改用页闩锁 + 事务锁 |
+| **单次 `write()` 的偏移更新是原子的** | `O_APPEND` 语义由 POSIX 明确保证"取末尾 + 写"之间不被打断；非 `O_APPEND` 时偏移藏在 fd 里，两个线程共用一个 fd 就抢偏移 | `my_write()` 用 `write()`，所以必须靠 `LOCK_log` 等上层锁串行 |
+| **`pwrite()` 的 offset 由调用方给** | 不读也不改 fd 里的偏移（不碰 `f_pos_lock`），所以多线程各按自己的 offset 写**不需要协调**；是否真并发取决于文件系统与 I/O 模式（见下）；**重叠范围**的写 → 每字节"最后写者赢"，内容不确定 | InnoDB 每页一个 offset，天然不重叠，`SyncFileIO::execute` 用 `pwrite` |
+| **`fsync()`/`fdatasync()` 是整文件语义** | 没有"只刷 [a,b) 这段"的持久化原语（`sync_file_range()` 只是提示，不保证落盘） | redo/binlog 的组提交都是"整文件 fsync"，靠 LSN 边界表达顺序 |
+| **`rename()` 原子** | 同文件系统内，指向新 inode 的切换对读者原子可见 | `atomic_ddl`/redo 文件切换/临时文件改名都靠它，而不是靠锁 |
+| **数据块原子性只到扇区** | 512B/4KB 扇区内的写可能撕裂（torn write），整页 16KB 不保证原子 | 这正是 doublewrite 存在的唯一理由；checksum 负责事后发现 |
+
+文件锁在 InnoDB 里唯一的用法就是"单实例互斥"，直接看图更清楚：
+
+```cpp
+/* os0file.cc：对第一个数据文件加整文件排他写锁，防止两个 mysqld 共用数据目录 */
+static int os_file_lock(int fd, const char *name) {
+  struct flock lk;
+  lk.l_type = F_WRLCK;              // ★ 排他写锁
+  lk.l_whence = SEEK_SET;
+  lk.l_start = lk.l_len = 0;        // ★ 0 表示到文件末尾，即"整文件"
+  if (fcntl(fd, F_SETLK, &lk) == -1) {
+    ib::error(ER_IB_MSG_749) << "Unable to lock " << name << " error: " << errno;
+    if (errno == EAGAIN || errno == EACCES)
+      ib::info(ER_IB_MSG_750) << "Check that you do not already have another mysqld ...";
+    return (-1);
+  }
+  return (0);
+}
+```
+
+**Linux 上的两个实现细节决定了"能不能真并发"**：
+
+- **buffered write（默认）走 inode 排他锁**：`generic_file_write_iter()` 用 `inode_lock()`（`i_rwsem` 独占）把整个 `write()` 包住，所以同一文件上的两次 buffered `write()` 是**串行**的——"单次 write 不交错"在 Linux 上成立，靠的是这把锁，不是 POSIX 的承诺。
+- **`O_DIRECT` write 走共享锁**：ext4/XFS 的 direct I/O 路径用 `inode_lock_shared()`（必要时才升级为独占做 extent 转换），因此**同一文件的不同 offset 可以真正并发提交**。这是 InnoDB 设 `innodb_flush_method=O_DIRECT` 之后，多个 `innodb_write_io_threads` 能同时写一个 `.ibd` 的前提；换成 buffered 模式就先被 VFS 串行化了（还要多一层 page cache 拷贝）。
+
+> 由此可以反推 InnoDB 的假设清单：① 允许在同一文件上按页 `pwrite`，且不同页能并发；② 单页写可能撕裂，必须自己能修复（doublewrite + checksum）；③ `fsync` 只保证"调用前的写"落盘，不保证顺序，所以要在 redo 里显式写 LSN，再靠 `flushed_to_disk_lsn` 判断。三条假设在 ext4/XFS 本地盘上成立，在 NFS / 部分网络文件系统上不成立——这正是官方对"数据目录放 NFS"长期持否定态度的底层原因（缓存一致性、`fsync` 语义、`O_DIRECT` 支持都不可靠）。
+
+| 策略 | 保护对象 | 手段 | 落点 |
+|---|---|---|---|
+| ① 逻辑记录级互斥 | 同一条日志记录不被别的记录插进来 | 一把全局 mutex 包住"写完整条记录 + flush" | slow/general log 的 `LOCK_log`；error log 的 `THR_LOCK_log_buffered` |
+| ② 阶段流水线 + 单 leader 批量写 | binlog | flush / sync / commit 三个阶段各一把 mutex，leader 一次写完整个 group 的 cache | `LOCK_log` / `LOCK_sync` / `LOCK_commit` |
+| ③ 页级闩锁 + 单写标记 | InnoDB 数据页 / undo / ibuf | `pwrite` 显式 offset + 页 SX latch + `BUF_IO_WRITE` | `buf_flush_write_block_low` → `fil_io` → `os_file_write_page` |
+| ④ 单写线程 | redo | 专用 `log_writer` 独占写，用户线程只 memcpy 进 ring buffer | `log_writer_write_buffer` |
+| ⑤ 线程私有文件（**不需要锁**） | 临时文件、binlog cache、per-worker relay log | 文件名唯一（UUID）/ 每线程一份 | `create_temp_file`、`binlog_cache_data` |
+| ⑥ 分片 mutex | doublewrite | 每个 dblwr 分片一把 `m_mutex`（`LATCH_ID_DBLWR`），队列满时批量刷 | `buf0dblwr.cc` |
+
+#### ① `my_write()` 自己不加锁，也加不了
+
+```cpp
+size_t my_write(File Filedes, const uchar *Buffer, size_t Count, myf MyFlags) {
+  for (;;) {
+    ...
+    int64_t writtenbytes =
+        (mock_write ? mock_write(Filedes, Buffer, ToWriteCount)
+                    : write(Filedes, Buffer, ToWriteCount));   // ★ 裸 write()，无锁
+    if (writtenbytes == static_cast<int64_t>(Count)) { sum_written += writtenbytes; break; }
+    if (writtenbytes != -1) {                                  // ★ 短写：推进缓冲继续写
+      sum_written += writtenbytes;
+      Buffer += writtenbytes;
+      Count -= writtenbytes;
+    }
+    ...
+    if (my_errno() == EINTR) continue;                         // ★ 被信号打断就重试
+    ...
+  }
+```
+
+两个后果：
+
+- **用的是 `write()` 而不是 `pwrite()`**——文件偏移由 fd 共享，同一 fd 上并发写必然抢偏移，所以调用方必须自己串行化；
+- **一条逻辑记录可能被拆成多次 `write()`**（`IO_CACHE` 缓冲区边界、短写、EINTR / ENOSPC 重试）。Linux 上单次 buffered `write()` 靠 inode 排他锁（`i_rwsem`）串行，所以**单次调用**的字节不交错；但 POSIX 本身并不承诺这一点，`O_DIRECT` 路径还走共享锁，而且短写会把一条记录拆成多次调用——**"一条逻辑记录"整体仍然不原子**。所以记录级完整性必须靠上层锁。
+
+#### ② 查询日志：一把 mutex 包住"整条记录 + flush"
+
+```cpp
+bool File_query_log::write_slow(THD *thd, ...) {
+  mysql_mutex_lock(&LOCK_log);            // ★ 从第一条 my_b_write 一直持到 flush 完
+  ...
+  if (my_b_write(&log_file, ...) || flush_io_cache(&log_file))
+    goto err;
+  mysql_mutex_unlock(&LOCK_log);
+```
+
+`write_general()` 结构与它一致。注意这里的 `LOCK_log` 是 `sql/log.cc` 的**文件内静态变量**，与 `MYSQL_BIN_LOG::LOCK_log`（实例成员）**只是重名，毫无关系**。
+
+#### ③ binlog：锁保护的是"阶段"，不是"字节"
+
+```cpp
+  /* ordered_commit：进入 FLUSH 阶段时拿 LOCK_log */
+  if (change_stage(thd, Commit_stage_manager::BINLOG_FLUSH_STAGE, thd, nullptr,
+                   &LOCK_log))
+    return finish_commit(thd);
+  flush_error = process_flush_stage_queue(&total_bytes, &wait_queue);  // leader 收齐各线程 cache
+  if (flush_error == 0 && total_bytes > 0)
+    flush_error = flush_cache_to_file(&flush_end_pos);                 // 仍在 LOCK_log 下
+```
+
+三点：
+
+- 各事务先写**自己的** `binlog_cache_data`（线程私有，无需锁），只有 flush 阶段才汇总；
+- leader 在持 `LOCK_log` 期间把整个 group 的 cache 依次写进文件，**一次 `my_b_flush_io_cache` 落一批**；
+- `LOCK_sync` 单独负责 fsync（`sync_binlog` 的计数与顺序），`LOCK_commit` 负责引擎层提交顺序。三把锁分离，才让"本组 sync 时下一组已经在 flush"成为可能。
+
+#### ④ InnoDB 数据页：文件无锁，页有主
+
+```cpp
+static void buf_flush_write_block_low(buf_page_t *bpage, buf_flush_t flush_type, bool sync) {
+  ...
+  ut_ad(bpage->is_io_fix_write());        // ★ 已置 BUF_IO_WRITE：这一页只有我在写
+  ut_ad(!buf_page_get_mutex(bpage)->is_owned());   // ★ 页 mutex 已放掉，不影响并发
+  ...
+  /* 落盘前先把 redo 推到该页的 newest_lsn（WAL） */
+  if (log_sys->flushed_to_disk_lsn.load() < flush_to_lsn)
+    log_write_up_to(*log_sys, flush_to_lsn, true);
+```
+
+置 `BUF_IO_WRITE` 之前还要拿页的 **SX latch**（`rw_lock_sx_lock_nowait(rw_lock, BUF_IO_WRITE, ...)`）或 `flush_state_mutex`。所以同一页不会被两个线程同时写，而**不同页可以真并发**——写系统调用本身是 `pwrite(fd, buf, n, offset)`，offset 显式传入，互不干扰：
+
+```cpp
+ssize_t SyncFileIO::execute(const IORequest &request) {
+  if (request.is_read()) n_bytes = pread(m_fh, m_buf, m_n, m_offset);
+  else                   n_bytes = pwrite(m_fh, m_buf, m_n, m_offset);   // ★ 显式 offset
+```
+
+#### ⑤ redo：8.0.30 起是单写者模型
+
+```cpp
+static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+  ut_ad(log_writer_mutex_own(log));       // ★ 写 redo 文件必须持 log_writer_mutex
+  ...
+  const lsn_t last_write_lsn = log.write_lsn.load();
+```
+
+`innodb_log_writer_threads=ON`（默认）时只有 `log_writer` 线程抢这把锁；`=OFF` 时用户线程自己在 `log_write_up_to()` 里抢同一把锁写。fsync 是另一个线程 `log_flusher`（`log_flusher_mutex`）——**写与刷分离**，这是 8.0.30 redo 重写的核心（消除 `log_sys->mutex` 全局争用，见本篇「I/O 线程模型」）。
+
+#### ⑥ 唯一自带锁的写缓存：`IO_CACHE::append_buffer_lock`
+
+```cpp
+int my_b_append(IO_CACHE *info, const uchar *Buffer, size_t Count) {
+  assert(!info->share);
+  lock_append_buffer(info);         // ★ 只有 SEQ_READ_APPEND 缓存才需要
+  ...
+  if (my_b_flush_io_cache(info, 0)) { unlock_append_buffer(info); return 1; }
+```
+
+普通 `my_b_write()` 是 inline 的 memcpy，**不加锁**；`append_buffer_lock` 只服务 `SEQ_READ_APPEND`（读写同时进行、且有 `share` 复用的老机制），8.0 里几乎没有调用方。
+
+#### 反直觉清单
+
+- **`write()` 与 `pwrite()` 不是风格差异**：前者共享 fd 偏移、必须上层串行；后者显式 offset，天然支持"同文件不同区域并发"。
+- **文件级锁（`fcntl`）在 MySQL 里只有两处，而且都不是为了并发 IO**：MyISAM 的外部锁走 `storage/myisam/my_lock.cc` 的 `my_lock()`（`F_RDLCK/F_WRLCK`，跨进程 `LOCK TABLES`）；InnoDB 的 `os_file_lock()`（`os0file.cc`，`F_SETLK` + `F_WRLCK`，Unix 下 `USE_FILE_LOCK` 生效）只锁**第一个数据文件**，用途是**防止两个 mysqld 打开同一数据目录**。真正的并发 IO 保护是页闩锁与事务锁。
+- **"并发写同一文件"≠"冲突"**：binlog 一个文件被所有事务写，但冲突点在 `LOCK_log`；数据文件一个 `.ibd` 被多个线程写，冲突点在页。
+- **锁名为 `LOCK_log` 的有两把，而且共用同一个 PFS 名**：`sql/log.cc` 的静态 mutex（慢日志/通用日志）与 `MYSQL_BIN_LOG::LOCK_log`（binlog 阶段锁）——两者都用 `key_LOG_LOCK_log` 初始化，PFS 里都显示为 `wait/synch/mutex/sql/LOG::LOCK_log`。**看 PFS 分不出是哪一把**，只能靠等待栈（`log.cc` 还是 `binlog.cc`）。
+
+---
+
 ### 其他文件 I/O
 
 | 子系统 | 入口 | ★ 关键事实 |
@@ -2691,7 +2908,7 @@ fallocate(fh, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
 | **用户线程单页刷为什么慢（四条叠加）** | 同上 | 对应 `Innodb_buffer_pool_wait_free` |
 | **文件扩展 `Fil_shard::space_extend`** | [`fil.md`](fil.md) | `is_being_extended` 互斥；记 redo 但**故意不** `log_write_up_to` |
 | **fsync 并发去重 `space_flush`（合并 fsync）** | [`fil.md`](fil.md) | `sync_event` + 四计数器；`O_DIRECT_NO_FSYNC` 下只在文件变大时刷 |
-| **doublewrite 的完整实现** | [`dblwr.md`](dblwr.md) | 见[核心实现四](#核心实现四doublewrite) |
+| **doublewrite 的完整实现** | [`dblwr.md`](dblwr.md) | 见 [`dblwr.md`](dblwr.md) |
 
 #### AIO 槽位耗尽会直接阻塞刷脏
 
@@ -2705,7 +2922,7 @@ buf_flush_write_block_low → dblwr::write → fil_io(NORMAL) → os_aio_func �
 
 > **这解释了为什么 `innodb_io_capacity` 调得过高（超过磁盘真实能力）反而会让刷脏和前台查询一起抖动**：投递速度超过收割速度 → 槽位打满 → 阻塞。
 >
-> **槽位的两种选择策略**（native AIO 跨 segment 轮询分摊 vs 模拟 AIO 按偏移映射便于合并）见[核心实现三](#核心实现三aio-子系统)。
+> **槽位的两种选择策略**（native AIO 跨 segment 轮询分摊 vs 模拟 AIO 按偏移映射便于合并）见[「AIO 子系统」](#aio-子系统)。
 
 ---
 
@@ -2745,7 +2962,7 @@ server 层 `close_cached_tables`（`sql/sql_base.cc`）的语义是**关闭表�
 |------|------|------|
 | 表空间 export/import | `row_quiesce_table_start` / `row_quiesce_write_cfg` | 生成 `.cfg`（元数据）与 `.cfp`（加密传输密钥） |
 | `ALTER TABLE ... IMPORT TABLESPACE` | `ha_innobase::discard_or_import_tablespace` + `Fil_shard::space_delete` 等 | 会删 `.cfg`/`.cfp` |
-| clone | `Clone_Handle::apply` / `extend_and_flush_files` | 见[核心实现七](#核心实现七其他文件-io) |
+| clone | `Clone_Handle::apply` / `extend_and_flush_files` | 见[「其他文件 I/O」](#其他文件-io) |
 | BP dump/load | `buf_dump` / `buf_load` | 关机导出 page id 列表，开机预读（受 io_capacity 限速） |
 
 ---
@@ -2847,7 +3064,7 @@ server 层 `close_cached_tables`（`sql/sql_base.cc`）的语义是**关闭表�
 
 | 变量 | 默认 | 作用域 | 说明 |
 |------|------|--------|------|
-| `innodb_flush_method` | `fsync` | Global，**READONLY** | 数据文件的 I/O 方式；六个取值见[核心实现二](#核心实现二os_file-与-io-方式o_direct--o_sync--fsync)。**云上显式设 `O_DIRECT`** |
+| `innodb_flush_method` | `fsync` | Global，**READONLY** | 数据文件的 I/O 方式；六个取值见[「os_file 与 I/O 方式」](#os_file-与-io-方式o_direct--o_sync--fsync)。**云上显式设 `O_DIRECT`** |
 | `innodb_use_fdatasync` | `OFF` | Global，动态 | `fsync` → `fdatasync`，省元数据刷写 |
 | `innodb_disable_sort_file_cache` | `OFF` | Global，动态 | DDL sort 临时文件是否 O_DIRECT（避免污染 OS cache） |
 | `innodb_dedicated_server` | `OFF` | Global，READONLY | 按内存推算 BP / 日志文件大小；★ 未显式指定 flush_method 时**静默改为 `O_DIRECT_NO_FSYNC`** |
@@ -2897,7 +3114,7 @@ server 层 `close_cached_tables`（`sql/sql_base.cc`）的语义是**关闭表�
 | `myisam_use_mmap` / `myisam_mmap_size` | — | MyISAM 是否用 mmap 代替 pread/pwrite |
 | `key_buffer_size` | — | MyISAM key cache（独立于 OS page cache 的第二层缓存） |
 
-> `internal_tmp_disk_storage_engine` **在 8.0.39 已移除**（详见[核心实现六](#内部临时表与排序文件最容易产生意外-io-的地方)）。
+> `internal_tmp_disk_storage_engine` **在 8.0.39 已移除**（详见[「内部临时表与排序文件」](#内部临时表与排序文件最容易产生意外-io-的地方)）。
 
 ---
 

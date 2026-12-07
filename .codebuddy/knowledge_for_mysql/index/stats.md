@@ -129,6 +129,208 @@ static inline bool dict_stats_is_persistent_enabled(const dict_table_t *table) {
 
 ---
 
+### ★ 采样算法的自述（`dict0stats.cc:53-116`）
+
+这是上游自己写的最完整一份说明，**逐字**：
+
+```cpp
+/* Sampling algorithm description @{
+
+The algorithm is controlled by one number - N_SAMPLE_PAGES(index),
+let it be A, which is the number of leaf pages to analyze for a given index
+for each n-prefix (if the index is on 3 columns, then 3*A leaf pages will be
+analyzed).
+
+Let the total number of leaf pages in the table be T.
+Level 0 - leaf pages, level H - root.
+
+Definition: N-prefix-boring record is a record on a non-leaf page that equals
+the next (to the right, cross page boundaries, skipping the supremum and
+infimum) record on the same level when looking at the fist n-prefix columns.
+The last (user) record on a level is not boring (it does not match the
+non-existent user record to the right). We call the records boring because all
+the records on the page below a boring record are equal to that boring record.
+
+We avoid diving below boring records when searching for a leaf page to
+estimate the number of distinct records because we know that such a leaf
+page will have number of distinct records == 1.
+
+For each n-prefix: start from the root level and full scan subsequent lower
+levels until a level that contains at least A*10 distinct records is found.
+Lets call this level LA.
+...
+After finding the appropriate level LA with >A*10 distinct records (or less in
+the exceptions described above), divide it into groups of equal records and
+pick A such groups. Then pick the last record from each group.
+...
+Let the number of different key values found in each leaf page i be Pi (i=1..A).
+Let N_DIFF_AVG_LEAF be (P1 + P2 + ... + PA) / A.
+Let the number of different key values on level LA be N_DIFF_LA.
+Let the total number of records on level LA be TOTAL_LA.
+Let R be N_DIFF_LA / TOTAL_LA, we assume this ratio is the same on the
+leaf level.
+Let the number of leaf pages be N.
+Then the total number of different key values on the leaf level is:
+N * R * N_DIFF_AVG_LEAF.
+See REF01 for the implementation.
+
+The above describes how to calculate the cardinality of an index.
+This algorithm is executed for each n-prefix of a multi-column index
+where n=1..n_uniq.
+@} */
+```
+
+/* 【注】★ **"we assume this ratio is the same on the leaf level"** ——
+   这一句就是"索引基数会漂移"的总根因：整棵树只在 **LA 这一层**做了真实统计，
+   叶子层的分布是**按 LA 层的比例外推**出来的。 */
+
+采样规模常量（`dict0stats.cc:130-139`）：
+
+```cpp
+/* Gets the number of leaf pages to sample in persistent stats estimation */
+#define N_SAMPLE_PAGES(index)                                    \
+  static_cast<uint64_t>((index)->table->stats_sample_pages != 0  \
+                            ? (index)->table->stats_sample_pages \
+                            : srv_stats_persistent_sample_pages)
+
+/* number of distinct records on a given level that are required to stop
+descending to lower levels and fetch N_SAMPLE_PAGES(index) records
+from that level */
+#define N_DIFF_REQUIRED(index) (N_SAMPLE_PAGES(index) * 10)
+```
+
+/* 【注】① `N_SAMPLE_PAGES` 优先取**表级** `stats_sample_pages`（`STATS_SAMPLE_PAGES` 子句），
+   为 0 才回落全局 `innodb_stats_persistent_sample_pages`；
+   ② "停止下潜"的阈值是 `A * 10` 个不同值——即**要保证每层至少能分出 A 组**。 */
+
+#### 外推公式的实现（`dict0stats.cc:1619-1648`）
+
+```cpp
+    if (data->level == 1) {
+      /* If we know the number of records on level 1, then
+      this number is the same as the number of pages on
+      level 0 (leaf). */
+      n_ordinary_leaf_pages = data->n_recs_on_level;
+    } else {
+      /* If we analyzed D ordinary leaf pages and found E
+      external pages in total linked from those D ordinary
+      leaf pages, then this means that the ratio
+      ordinary/external is D/E. Then the ratio ordinary/total
+      is D / (D + E). Knowing that the total number of pages
+      is T (including ordinary and external) then we estimate
+      that the total number of ordinary leaf pages is
+      T * D / (D + E). */
+      n_ordinary_leaf_pages =
+          index->stat_n_leaf_pages * data->n_leaf_pages_to_analyze /
+          (data->n_leaf_pages_to_analyze + data->n_external_pages_sum);
+    }
+
+    /* See REF01 for an explanation of the algorithm */
+    index->stat_n_diff_key_vals[n_prefix - 1] =
+        n_ordinary_leaf_pages
+
+        * data->n_diff_on_level / data->n_recs_on_level
+
+        * data->n_diff_all_analyzed_pages / data->n_leaf_pages_to_analyze;
+
+    index->stat_n_sample_sizes[n_prefix - 1] = data->n_leaf_pages_to_analyze;
+```
+
+/* 【注】★ 三个因子相乘 = `叶子页数 × (LA层不同值比例) × (每叶平均不同值)`，
+   与注释里的 `N * R * N_DIFF_AVG_LEAF` 一一对应。注意中间那个分支：
+   **有外置页（LOB）时，叶子页数还要按"普通页 / (普通页+外置页)"再缩一次**。 */
+
+#### 分段随机选页：`dict_stats_analyze_index_for_n_prefix()`
+
+`dict0stats.cc:1408-1599`（节选核心选点逻辑）：
+
+```cpp
+  for (i = 0; i < n_diff_data->n_leaf_pages_to_analyze; i++) {
+    /* there are n_diff_on_level elements
+    in 'boundaries' and we divide those elements
+    into n_leaf_pages_to_analyze segments, for example:
+
+    let n_diff_on_level=100, n_leaf_pages_to_analyze=4, then:
+    segment i=0:  [0, 24]
+    segment i=1: [25, 49]
+    segment i=2: [50, 74]
+    segment i=3: [75, 99] or
+    ...
+    then we select a random record from each segment and dive
+    below it */
+    const uint64_t n_diff = n_diff_data->n_diff_on_level;
+    const uint64_t n_pick = n_diff_data->n_leaf_pages_to_analyze;
+
+    const uint64_t left = n_diff * i / n_pick;
+    const uint64_t right = n_diff * (i + 1) / n_pick - 1;
+
+    ut_a(left <= right);
+    ut_a(right <= last_idx_on_level);
+
+    const uint64_t rnd = ut::random_from_interval(left, right);
+
+    const uint64_t dive_below_idx = boundaries->at(rnd);
+    ...
+    dict_stats_analyze_index_below_cur(pcur.get_btr_cur(), n_prefix,
+                                       &n_diff_on_leaf_page, &n_external_pages);
+
+    /* We adjust n_diff_on_leaf_page here to avoid counting
+    one value twice - once as the last on some page and once
+    as the first on another page. Consider the following example:
+    Leaf level:
+    page: (2,2,2,2,3,3)
+    ... many pages like (3,3,3,3,3,3) ...
+    page: (3,3,3,3,5,5)
+    ... many pages like (5,5,5,5,5,5) ...
+    page: (5,5,5,5,8,8)
+    page: (8,8,8,8,9,9)
+    our algo would (correctly) get an estimate that there are
+    2 distinct records per page (average). Having 4 pages below
+    non-boring records, it would (wrongly) estimate the number
+    of distinct records to 8. */
+    if (n_diff_on_leaf_page > 0) {
+      n_diff_on_leaf_page--;
+    }
+```
+
+/* 【注】★ 那段"避免重复计数"的注释是理解采样精度的关键：**相邻页的边界值会被数两次**，
+   所以每页的 n_diff 统一减 1。这是一个**有意识的偏差修正**，但它假设了
+   "每页都会与下一页共享一个边界值"——这也是估算而非精确的原因之一。 */
+
+单页内的 n_diff 统计 `dict_stats_scan_page()`（`dict0stats.cc:1114-1228`）：
+
+```cpp
+  if (scan_method == COUNT_ALL_NON_BORING_AND_SKIP_DEL_MARKED) {
+    get_next = page_rec_get_next_non_del_marked;
+  } else {
+    get_next = page_rec_get_next_const;
+  }
+  ...
+  *n_diff = 1;
+
+  while (!page_rec_is_supremum(next_rec)) {
+    ulint matched_fields;
+    ...
+    /* check whether rec != next_rec when looking at
+    the first n_prefix fields */
+    cmp_rec_rec_with_match(rec, next_rec, offsets_rec, offsets_next_rec, index,
+                           false, false, &matched_fields);
+
+    if (matched_fields < n_prefix) {
+      /* rec != next_rec, => rec is non-boring */
+
+      (*n_diff)++;
+
+      if (scan_method == QUIT_ON_FIRST_NON_BORING) {
+        break;
+      }
+    }
+```
+
+/* 【注】★ `cmp_rec_rec_with_match(..., false, false, &matched_fields)` 的**第 3 个实参
+   `nulls_unequal` 硬编码为 false**——这条是"易混淆点"里 `innodb_stats_method`
+   实际不参与页内比较的源码依据。 */
+
 ### 采样的产生
 
 #### 持久化采样：分层下潜 + 分段随机
@@ -275,6 +477,262 @@ constexpr uint64_t BTR_TABLE_STATS_FROM_SAMPLE(value, index, sample, ext_size, n
 
 ---
 
+### ★ 触发判据：`row_update_statistics_if_needed()`
+
+★ `dict_stats_update_if_needed()` **不存在**（全仓 0 命中）。真身是
+`storage/innobase/row/row0mysql.cc:1124-1162`：
+
+```cpp
+/** Updates the table modification counter and calculates new estimates
+ for table and index statistics if necessary. */
+static inline void row_update_statistics_if_needed(
+    dict_table_t *table) /*!< in: table */
+{
+  uint64_t counter;
+  uint64_t n_rows;
+
+  if (!table->stat_initialized) {
+    ...
+    return;
+  }
+
+  counter = table->stat_modified_counter++;
+  n_rows = dict_table_get_n_rows(table);
+
+  if (dict_stats_is_persistent_enabled(table)) {
+    if (counter > n_rows / 10 /* 10% */
+        && dict_stats_auto_recalc_is_enabled(table)) {
+      dict_stats_recalc_pool_add(table);
+      table->stat_modified_counter = 0;
+    }
+    return;
+  }
+
+  /* Calculate new statistics if 1 / 16 of table has been modified
+  since the last time a statistics batch was run.
+  We calculate statistics at most every 16th round, since we may have
+  a counter table which is very small and updated very often. */
+
+  if (counter > 16 + n_rows / 16 /* 6.25% */) {
+    ut_ad(!dict_sys_mutex_own());
+    /* this will reset table->stat_modified_counter to 0 */
+    dict_stats_update(table, DICT_STATS_RECALC_TRANSIENT);
+  }
+}
+```
+
+/* 【注】★ 三条常被混为一谈的判据，其实是两套：
+   - **persistent 模式**：改动 > `n_rows / 10`（10%）且开了 auto_recalc ⇒ **只入队**（`dict_stats_recalc_pool_add`），
+     由后台线程异步重算，**当前线程不阻塞**；
+   - **transient 模式**：改动 > `16 + n_rows / 16`（≈6.25%）⇒ **立即同步** `dict_stats_update(TRANSIENT)`。
+   那条 "at most every 16th round" 的注释说明 `+16` 是为了**让极小的计数表不要每轮都重算**。 */
+
+#### 两套模式的定义（`dict0stats.h:43-63`）
+
+```cpp
+enum dict_stats_upd_option_t {
+  DICT_STATS_RECALC_PERSISTENT, /* (re) calculate the
+                           statistics using a precise and slow
+                           algo and save them to the persistent
+                           storage, if the persistent storage is
+                           not present then emit a warning and
+                           fall back to transient stats */
+  DICT_STATS_RECALC_TRANSIENT,  /* (re) calculate the statistics
+                            using an imprecise quick algo
+                            without saving the results
+                            persistently */
+  DICT_STATS_EMPTY_TABLE,       /* Write all zeros (or 1 where it makes sense)
+                                into a table and its indexes' statistics
+                                members. The resulting stats correspond to an
+                                empty table. If the table is using persistent
+                                statistics, then they are saved on disk. */
+  DICT_STATS_FETCH_ONLY_IF_NOT_IN_MEMORY /* fetch the stats
+                          from the persistent storage if the in-memory
+                          structures have not been initialized yet,
+                          otherwise do nothing */
+};
+```
+
+/* 【注】★ 枚举注释本身就是两套模式的对比：**persistent = 精确但慢 + 落盘**；
+   transient = **imprecise quick** + 不落盘。第 4 个值 `FETCH_ONLY_IF_NOT_IN_MEMORY`
+   是"开表时只读盘、已初始化就不动"。 */
+
+调度总入口 `dict_stats_update()`（`dict0stats.cc:2814-2979`，关键分支）：
+
+```cpp
+    case DICT_STATS_RECALC_PERSISTENT:
+
+      if (srv_read_only_mode) {
+        break;
+      }
+
+      /* wakes the last purge batch for exact recalculation */
+      if (trx_sys->rseg_history_len.load() > 0) {
+        srv_wake_purge_thread_if_not_active();
+      }
+
+      /* Persistent recalculation requested, called from
+      1) ANALYZE TABLE, or
+      2) the auto recalculation background thread, or
+      3) open table if stats do not exist on disk and auto recalc
+         is enabled */
+      ...
+      err = dict_stats_update_persistent(table);
+      if (err != DB_SUCCESS) {
+        return (err);
+      }
+      return (dict_stats_save(table, nullptr));
+
+    case DICT_STATS_RECALC_TRANSIENT:
+      break;
+      ...
+    case DICT_STATS_FETCH_ONLY_IF_NOT_IN_MEMORY:
+      ...
+      if (table->stat_initialized) {
+        return (DB_SUCCESS);
+      }
+      ...
+      err = dict_stats_fetch_from_ps(t);
+```
+
+/* 【注】★ 一处容易被忽略的细节：persistent 重算前会**先唤醒 purge**
+   （`srv_wake_purge_thread_if_not_active()`），因为 `dict_stats_include_delete_marked=OFF`
+   时希望 delete-marked 记录先被清掉，统计才准。 */
+
+#### 四个触发点
+
+**① DML**：`row_update_statistics_if_needed()`（上文，persistent 只入队 / transient 立即算）。
+
+**② ANALYZE TABLE**（`ha_innodb.cc:18107-18120` → `info_low()` 的 `HA_STATUS_TIME` 分支，`:17231-17251`）：
+
+```cpp
+int ha_innobase::analyze(THD *,          /*!< in: connection thread handle */
+                         HA_CHECK_OPT *) /*!< in: currently ignored */
+{
+  /* Simply call info_low() with all the flags
+  and request recalculation of the statistics */
+  int ret = info_low(HA_STATUS_TIME | HA_STATUS_CONST | HA_STATUS_VARIABLE,
+                     true /* this is ANALYZE */);
+
+  if (ret != 0) {
+    return (HA_ADMIN_FAILED);
+  }
+
+  return (HA_ADMIN_OK);
+}
+```
+
+```cpp
+  if (flag & HA_STATUS_TIME) {
+    if (is_analyze || innobase_stats_on_metadata) {
+      dict_stats_upd_option_t opt;
+      dberr_t ret;
+
+      m_prebuilt->trx->op_info = "updating table statistics";
+
+      if (dict_stats_is_persistent_enabled(ib_table)) {
+        if (is_analyze) {
+          opt = DICT_STATS_RECALC_PERSISTENT;
+        } else {
+          /* This is e.g. 'SHOW INDEXES', fetch
+          the persistent stats from disk. */
+          opt = DICT_STATS_FETCH_ONLY_IF_NOT_IN_MEMORY;
+        }
+      } else {
+        opt = DICT_STATS_RECALC_TRANSIENT;
+      }
+
+      ut_ad(!dict_sys_mutex_own());
+      ret = dict_stats_update(ib_table, opt);
+```
+
+/* 【注】★ 这段解释了一个常见困惑：**`SHOW INDEX` 会不会触发统计更新**？
+   persistent 模式下**不会**（走 `FETCH_ONLY_IF_NOT_IN_MEMORY`）；只有 transient 模式
+   且 `innodb_stats_on_metadata=ON` 时才会（这正是该变量默认 OFF 的原因）。 */
+
+**③ 开表**（`dict0stats.ic:143-161`）：
+
+```cpp
+/** Initialize table's stats for the first time when opening a table. */
+static inline void dict_stats_init(dict_table_t *table) /*!< in/out: table */
+{
+  ut_ad(!dict_sys_mutex_own());
+
+  if (table->stat_initialized) {
+    return;
+  }
+
+  dict_stats_upd_option_t opt;
+
+  if (dict_stats_is_persistent_enabled(table)) {
+    opt = DICT_STATS_FETCH_ONLY_IF_NOT_IN_MEMORY;
+  } else {
+    opt = DICT_STATS_RECALC_TRANSIENT;
+  }
+
+  dict_stats_update(table, opt);
+}
+```
+
+**④ 后台线程**（`dict0stats_bg.cc:354-389`）：
+
+```cpp
+/** This is the thread for background stats gathering. It pops tables, from
+the auto recalc list and proceeds them, eventually recalculating their
+statistics. */
+void dict_stats_thread() {
+  ut_a(!srv_read_only_mode);
+  THD *thd = create_internal_thd();
+
+  while (!SHUTTING_DOWN()) {
+    /* Wake up periodically even if not signaled. This is
+    because we may lose an event - if the below call to
+    dict_stats_process_entry_from_recalc_pool() puts the entry back
+    in the list, the os_event_set() will be lost by the subsequent
+    os_event_reset(). */
+    os_event_wait_time(dict_stats_event, MIN_RECALC_INTERVAL);
+    ...
+    dict_stats_process_entry_from_recalc_pool(thd);
+
+    os_event_reset(dict_stats_event);
+  }
+
+  destroy_internal_thd(thd);
+}
+```
+
+节流与重算点（`dict0stats_bg.cc:50-51`、`:260-321`）：
+
+```cpp
+/** Minimum time interval between stats recalc for a given table */
+constexpr std::chrono::seconds MIN_RECALC_INTERVAL{10};
+```
+
+```cpp
+  /* ut_time_monotonic() could be expensive, the current function
+  is called once every time a table has been changed more than 10% and
+  on a system with lots of small tables, this could become hot. If we
+  find out that this is a problem, then the check below could eventually
+  be replaced with something else, though a time interval is the natural
+  approach. */
+
+  if (std::chrono::steady_clock::now() - table->stats_last_recalc <
+      MIN_RECALC_INTERVAL) {
+    /* Stats were (re)calculated not long ago. To avoid
+    too frequent stats updates we put back the table on
+    the auto recalc list and do nothing. */
+
+    dict_stats_recalc_pool_add(table);
+
+  } else {
+    dict_stats_update(table, DICT_STATS_RECALC_PERSISTENT);
+  }
+```
+
+/* 【注】★ 后台线程那段"we may lose an event"注释与 `MIN_RECALC_INTERVAL = 10s`
+   是配套的：**与其精确唤醒，不如每 10 秒兜底醒来一次**——丢了信号也不会漏。
+   同一张表 10 秒内不重复重算，被塞回队列尾部。 */
+
 ### 触发与生命周期
 
 #### 何时重算：10% 判据与后台线程
@@ -418,9 +876,314 @@ else if (range.range_flag & SKIP_RECORDS_IN_RANGE && ...) {
 
 ---
 
+### 注册原文（`storage/innobase/handler/ha_innodb.cc`；`MYSQL_SYSVAR_*` 自动加 `innodb_` 前缀）
+
+```cpp
+// ha_innodb.cc:22203-22208
+static MYSQL_SYSVAR_ULONGLONG(
+    stats_transient_sample_pages, srv_stats_transient_sample_pages,
+    PLUGIN_VAR_OPCMDARG,
+    "The number of leaf index pages to sample when calculating transient"
+    " statistics (if persistent statistics are not used, default 8)",
+    nullptr, nullptr, 8, 1, ~0ULL, 0);
+
+// ha_innodb.cc:22210-22214
+static MYSQL_SYSVAR_BOOL(
+    stats_persistent, srv_stats_persistent, PLUGIN_VAR_OPCMDARG,
+    "InnoDB persistent statistics enabled for all tables unless overridden"
+    " at table level",
+    nullptr, nullptr, true);
+
+// ha_innodb.cc:22216-22222
+static MYSQL_SYSVAR_BOOL(
+    stats_auto_recalc, srv_stats_auto_recalc, PLUGIN_VAR_OPCMDARG,
+    "InnoDB automatic recalculation of persistent statistics enabled for all"
+    " tables unless overridden at table level (automatic recalculation is only"
+    " done when InnoDB decides that the table has changed too much and needs a"
+    " new statistics)",
+    nullptr, nullptr, true);
+
+// ha_innodb.cc:22224-22229
+static MYSQL_SYSVAR_ULONGLONG(
+    stats_persistent_sample_pages, srv_stats_persistent_sample_pages,
+    PLUGIN_VAR_OPCMDARG,
+    "The number of leaf index pages to sample when calculating persistent"
+    " statistics (by ANALYZE, default 20)",
+    nullptr, nullptr, 20, 1, ~0ULL, 0);
+
+// ha_innodb.cc:21999-22003
+static MYSQL_SYSVAR_BOOL(
+    stats_include_delete_marked, srv_stats_include_delete_marked,
+    PLUGIN_VAR_OPCMDARG,
+    "Include delete marked records when calculating persistent statistics",
+    nullptr, nullptr, false);
+
+// ha_innodb.cc:22196-22201
+static MYSQL_SYSVAR_BOOL(
+    stats_on_metadata, innobase_stats_on_metadata, PLUGIN_VAR_OPCMDARG,
+    "Enable statistics gathering for metadata commands such as"
+    " SHOW TABLE STATUS for tables that use transient statistics (off by "
+    "default)",
+    nullptr, nullptr, false);
+
+// ha_innodb.cc:22976-22981
+static MYSQL_SYSVAR_ENUM(
+    stats_method, srv_innodb_stats_method, PLUGIN_VAR_RQCMDARG,
+    "Specifies how InnoDB index statistics collection code should"
+    " treat NULLs. Possible values are NULLS_EQUAL (default),"
+    " NULLS_UNEQUAL and NULLS_IGNORED",
+    nullptr, nullptr, SRV_STATS_NULLS_EQUAL, &innodb_stats_method_typelib);
+```
+
+名字表（`ha_innodb.cc:462-472`）：
+
+```cpp
+/** Possible values for system variable "innodb_stats_method". The values
+... "myisam_stats_method"(see "myisam_stats_method_names"), for better usability */
+static const char *innodb_stats_method_names[] = {
+    "nulls_equal", "nulls_unequal", "nulls_ignored", NullS};
+
+/** Used to define an enumerate type of the system variable innodb_stats_method.
+This is the same as "myisam_stats_method_typelib" */
+static TYPELIB innodb_stats_method_typelib = {
+    array_elements(innodb_stats_method_names) - 1,
+    "innodb_stats_method_typelib", innodb_stats_method_names, nullptr};
+```
+
+/* 【注】① 全部都是 `PLUGIN_VAR_OPCMDARG`——**都可动态改**（`stats_method` 是 `RQCMDARG`
+   需命令行/配置，但 SET GLOBAL 亦可行）；② ★ `innodb_stats_traditional` 与
+   `innodb_stats_fetch_retry_count` **在本树都不存在**（全仓 0 命中）——网上常见说法过时了。 */
+
+---
+
 ## Misc
 
 ### 统计项总表
+
+#### 内存里的统计项（`dict0mem.h:1213-1236`）
+
+```cpp
+  /*----------------------*/
+  /** Statistics for query optimization */
+  /** @{ */
+  /** approximate number of different key values for this index, for each
+  n-column prefix where 1 <= n <= dict_get_n_unique(index) (the array is
+  indexed from 0 to n_uniq-1); we periodically calculate new estimates */
+  uint64_t *stat_n_diff_key_vals;
+
+  /** number of pages that were sampled  to calculate each of
+  stat_n_diff_key_vals[], e.g. stat_n_sample_sizes[3] pages were sampled to get
+  the number stat_n_diff_key_vals[3]. */
+  uint64_t *stat_n_sample_sizes;
+
+  /* approximate number of non-null key values for this index, for each column
+  where 1 <= n <= dict_get_n_unique(index) (the array is indexed from 0 to
+  n_uniq-1); This is used when innodb_stats_method is "nulls_ignored". */
+  uint64_t *stat_n_non_null_key_vals;
+
+  /** approximate index size in database pages */
+  ulint stat_index_size;
+  /** approximate number of leaf pages in the index tree */
+  ulint stat_n_leaf_pages;
+  /** @} */
+```
+
+表级（`dict0mem.h:2239-2305`，节选）：
+
+```cpp
+  /** true if statistics have been calculated the first time after
+  database startup or table creation. */
+  unsigned stat_initialized : 1;
+
+  /** Timestamp of last recalc of the stats. */
+  std::chrono::steady_clock::time_point stats_last_recalc;
+  ...
+  /** Indicates whether the table uses persistent stats or not. See
+  DICT_STATS_PERSISTENT_ON and DICT_STATS_PERSISTENT_OFF. */
+  uint32_t stat_persistent;
+  ...
+  /** Indicates whether the table uses automatic recalc for persistent
+  stats or not. See DICT_STATS_AUTO_RECALC_ON and
+  DICT_STATS_AUTO_RECALC_OFF. */
+  uint32_t stats_auto_recalc;
+
+  /** The number of pages to sample for this table during persistent
+  stats estimation. If this is 0, then the value of the global
+  srv_stats_persistent_sample_pages will be used instead. */
+  ulint stats_sample_pages;
+
+  /** Approximate number of rows in the table. We periodically calculate
+  new estimates. */
+  uint64_t stat_n_rows;
+  ...
+  /** How many rows are modified since last stats recalc. When a row is
+  inserted, updated, or deleted, we add 1 to this number; we calculate
+  new estimates for the table and the indexes if the table has changed
+  too much, see row_update_statistics_if_needed(). The counter is reset
+  to zero at statistics calculation. This counter is not protected by
+  any latch, because this is only used for heuristics. */
+  uint64_t stat_modified_counter;
+```
+
+/* 【注】★ `stat_modified_counter` 那条注释是**根因 #6 的逐字证据**：
+   "not protected by any latch, because this is only used for heuristics"——
+   无锁累加、回滚不回退，是**有意的**取舍。 */
+
+#### 对照表：内存项 ↔ 落盘 `stat_name`
+
+| 统计项 | 声明 | 落盘 `stat_name` | 列 |
+|---|---|---|---|
+| `stat_n_diff_key_vals[]` | `dict0mem.h:1216` | `n_diff_pfx%02lu`（`dict0stats.cc:2303`） | `stat_value` |
+| `stat_n_sample_sizes[]` | `dict0mem.h:1221` | — | `sample_size` |
+| `stat_n_non_null_key_vals[]` | `dict0mem.h:1226` | **不落盘**（`dict0stats.cc:2660` 置 0） | — |
+| `stat_index_size` | `dict0mem.h:1231` | `"size"`（`dict0stats.cc:2335`） | `stat_value` |
+| `stat_n_leaf_pages` | `dict0mem.h:1234` | `"n_leaf_pages"`（`dict0stats.cc:2326`） | `stat_value` |
+| 表 `stat_n_rows` | `dict0mem.h:2286` | — | `innodb_table_stats.n_rows` |
+
+生成 `stat_name` 的那行：
+
+```cpp
+      snprintf(stat_name, sizeof(stat_name), "n_diff_pfx%02" ULINTPFS, i + 1);
+```
+
+#### 两张系统表的 DD 定义（`ha_innodb.cc:12979-13023`）
+
+```cpp
+  dd::Object_table *innodb_table_stats =
+      dd::Object_table::create_object_table();
+  innodb_table_stats->set_hidden(false);
+  def = innodb_table_stats->target_table_definition();
+  def->set_table_name("innodb_table_stats");
+  def->add_field(0, "database_name", db_field.c_str());
+  def->add_field(1, "table_name", table_field.c_str());
+  def->add_field(2, "last_update",
+                 "last_update TIMESTAMP NOT NULL \n"
+                 "  DEFAULT CURRENT_TIMESTAMP \n"
+                 "  ON UPDATE CURRENT_TIMESTAMP");
+  def->add_field(3, "n_rows", "n_rows BIGINT UNSIGNED NOT NULL");
+  def->add_field(4, "clustered_index_size",
+                 "clustered_index_size BIGINT UNSIGNED NOT NULL");
+  def->add_field(5, "sum_of_other_index_sizes",
+                 "sum_of_other_index_sizes BIGINT UNSIGNED NOT NULL");
+  def->add_index(0, "index_pk", "PRIMARY KEY (database_name, table_name)");
+  /* Options and tablespace are set at the SQL layer. */
+
+  dd::Object_table *innodb_index_stats =
+      dd::Object_table::create_object_table();
+  innodb_index_stats->set_hidden(false);
+  def = innodb_index_stats->target_table_definition();
+  def->set_table_name("innodb_index_stats");
+  def->add_field(0, "database_name", db_field.c_str());
+  def->add_field(1, "table_name", table_field.c_str());
+  def->add_field(2, "index_name", "index_name VARCHAR(64) NOT NULL");
+  def->add_field(3, "last_update",
+                 "last_update TIMESTAMP NOT NULL"
+                 "  DEFAULT CURRENT_TIMESTAMP"
+                 "  ON UPDATE CURRENT_TIMESTAMP");
+  /*
+          There are at least: stat_name='size'
+                  stat_name='n_leaf_pages'
+                  stat_name='n_diff_pfx%'
+  */
+  def->add_field(4, "stat_name", "stat_name VARCHAR(64) NOT NULL");
+  def->add_field(5, "stat_value", "stat_value BIGINT UNSIGNED NOT NULL");
+  def->add_field(6, "sample_size", "sample_size BIGINT UNSIGNED");
+  def->add_field(7, "stat_description",
+                 "stat_description VARCHAR(1024) NOT NULL");
+  def->add_index(0, "index_pk",
+                 "PRIMARY KEY (database_name, table_name, "
+                 "index_name, stat_name)");
+```
+
+/* 【注】① 两张表**都是非隐藏的**（`set_hidden(false)`），所以可以直接 `SELECT` 甚至 `UPDATE`——
+   这就是"手动改统计"能生效的原因（回读时那条注释还专门提了 `the user must have UPDATEd
+   the table manually and SET sample_size = NULL`）；② `innodb_index_stats` 的主键是
+   **(db, table, index, stat_name)**——这个顺序正是 `dict_stats_save()` 里为**防死锁**而
+   强制排序的依据（见下）。 */
+
+#### 写回与防死锁（`dict_stats_save()`，`dict0stats.cc:2180-2355`，节选）
+
+```cpp
+  /* Below we do all the modifications in innodb_index_stats in a single
+  transaction for performance reasons. Modifying more than one row in a
+  single transaction may deadlock with other transactions if they
+  lock the rows in different order. Other transaction could be for
+  example when we DROP a table and do
+  DELETE FROM innodb_index_stats WHERE database_name = '...'
+  AND table_name = '...'; which will affect more than one row. To
+  prevent deadlocks we always lock the rows in the same order - the
+  order of the PK, which is (database_name, table_name, index_name,
+  stat_name). This is why below we sort the indexes by name and then
+  for each index, do the mods ordered by stat_name. */
+
+  for (index = table->first_index(); index != nullptr; index = index->next()) {
+    indexes[index->name] = index;
+  }
+
+  index_map_t::const_iterator it;
+
+  for (it = indexes.begin(); it != indexes.end(); ++it) {
+    index = it->second;
+    ...
+    for (ulint i = 0; i < index->n_uniq; i++) {
+      char stat_name[16];
+      char stat_description[1024];
+      ...
+      snprintf(stat_name, sizeof(stat_name), "n_diff_pfx%02" ULINTPFS, i + 1);
+
+      /* craft a string that contains the column names */
+      snprintf(stat_description, sizeof(stat_description), "%s",
+               index->fields[0].name());
+      for (j = 1; j <= i; j++) {
+        ...
+      }
+
+      ret = dict_stats_save_index_stat(
+          index, now, stat_name, index->stat_n_diff_key_vals[i],
+          &index->stat_n_sample_sizes[i], stat_description, trx);
+```
+
+/* 【注】★ 这段是"批量 DML 防死锁"的教科书写法：**预先按主键顺序排序**再逐条改。
+   `indexes` 是一个 `std::map`（按键名排序），`stat_name` 内层循环也是从 `01` 递增。 */
+
+读回时 `stat_name` → 成员（`dict0stats.cc:2578-2662`）：
+
+```cpp
+#define PFX "n_diff_pfx"
+#define PFX_LEN 10
+
+  if (stat_name_len == 4 /* strlen("size") */
+      && native_strncasecmp("size", stat_name, stat_name_len) == 0) {
+    index->stat_index_size = (ulint)stat_value;
+    arg->stats_were_modified = true;
+  } else if (stat_name_len == 12 /* strlen("n_leaf_pages") */
+             && native_strncasecmp("n_leaf_pages", stat_name, stat_name_len) ==
+                    0) {
+    index->stat_n_leaf_pages = (ulint)stat_value;
+    arg->stats_were_modified = true;
+  } else if (stat_name_len > PFX_LEN /* e.g. stat_name=="n_diff_pfx01" */
+             && native_strncasecmp(PFX, stat_name, PFX_LEN) == 0) {
+    ...
+    /* extract 12 from "n_diff_pfx12..." into n_pfx
+    note that stat_name does not have a terminating '\0' */
+    n_pfx = (num_ptr[0] - '0') * 10 + (num_ptr[1] - '0');
+    ...
+    index->stat_n_diff_key_vals[n_pfx - 1] = stat_value;
+
+    if (sample_size != UINT64_UNDEFINED) {
+      index->stat_n_sample_sizes[n_pfx - 1] = sample_size;
+    } else {
+      /* hmm, strange... the user must have UPDATEd the
+      table manually and SET sample_size = NULL */
+      index->stat_n_sample_sizes[n_pfx - 1] = 0;
+    }
+
+    index->stat_n_non_null_key_vals[n_pfx - 1] = 0;
+```
+
+/* 【注】★ 最后一行 `stat_n_non_null_key_vals[n_pfx - 1] = 0;` 就是**根因 #13 的逐字证据**：
+   persistent 模式下该数组**读回来一律是 0**，于是 `nulls_ignored` 在计算
+   `rec_per_key` 时会退化成 `rec_per_key = 1.0`。 */
 
 | 统计项 | 计算方法 | 持久化 | 影响谁 |
 |---|---|---|---|
@@ -480,6 +1243,259 @@ else if (range.range_flag & SKIP_RECORDS_IN_RANGE && ...) {
 | 15 | 并发下 `records_in_range` 重试 4 次后返回常数 **10** | `btr0cur.cc` |
 
 ★ **第 13 与第 15 是最危险的两条**：它们不是"偏一点"，而是直接返回**极端值**——`rec_per_key=1.0` 让优化器以为该索引每行唯一（代价极低），`records_in_range=10` 是彻底脱离数据的兜底。**排查口诀**：EXPLAIN 的 rows 出现 1 或 10 这种"整得可疑"的值，优先怀疑这两条（其次是第 14 条的 `/2` 裁剪）。
+
+#### 上面 16 条里几条最"硬"的源码
+
+**根因 #2/#3 —— 外推假设（算法自述的最后一句）**：见上文「采样算法的自述」里
+`we assume this ratio is the same on the leaf level`。
+
+**根因 #13 —— `nulls_ignored` 退化成 `rec_per_key = 1.0`**（`ha_innodb.cc:17034-17098`）：
+
+```cpp
+rec_per_key_t innodb_rec_per_key(const dict_index_t *index, ulint i,
+                                 ha_rows records) {
+  rec_per_key_t rec_per_key;
+  uint64_t n_diff;
+
+  ut_a(index->table->stat_initialized);
+  ...
+  if (records == 0) {
+    /* "Records per key" is meaningless for empty tables.
+    Return 1.0 because that is most convenient to the Optimizer. */
+    return (1.0);
+  }
+
+  n_diff = index->stat_n_diff_key_vals[i];
+
+  if (n_diff == 0) {
+    rec_per_key = static_cast<rec_per_key_t>(records);
+  } else if (srv_innodb_stats_method == SRV_STATS_NULLS_IGNORED) {
+    uint64_t n_null;
+    uint64_t n_non_null;
+
+    n_non_null = index->stat_n_non_null_key_vals[i];
+
+    /* In theory, index->stat_n_non_null_key_vals[i]
+    should always be less than the number of records.
+    Since this is statistics value, the value could
+    have slight discrepancy. But we will make sure
+    the number of null values is not a negative number. */
+    if (records < n_non_null) {
+      n_null = 0;
+    } else {
+      n_null = records - n_non_null;
+    }
+
+    /* If the number of NULL values is the same as or
+    large than that of the distinct values, we could
+    consider that the table consists mostly of NULL value.
+    Set rec_per_key to 1. */
+    if (n_diff <= n_null) {
+      rec_per_key = 1.0;
+    } else {
+      ...
+    }
+  } else {
+    ...
+    rec_per_key = static_cast<rec_per_key_t>(records) / n_diff;
+  }
+
+  if (rec_per_key < 1.0) {
+    /* Values below 1.0 are meaningless and must be due to the
+    stats being imprecise. */
+    rec_per_key = 1.0;
+  }
+
+  return (rec_per_key);
+}
+```
+
+/* 【注】★ `n_non_null` 读回来是 0（persistent 不落盘它）⇒ `n_null = records`
+   ⇒ `n_diff <= n_null` ⇒ **`rec_per_key = 1.0`**。优化器会认为这个索引
+   "每个键值唯一"，代价被严重低估。这就是 `#13` 的完整链条。 */
+
+**根因 #12 —— 两个估计值算于不同时刻**（`ha_innodb.cc:17432-17445`，逐字注释）：
+
+```cpp
+        /* innodb_rec_per_key() will use
+        index->stat_n_diff_key_vals[] and the value we
+        pass index->table->stat_n_rows. Both are
+        calculated by ANALYZE and by the background
+        stats gathering thread (which kicks in when too
+        much of the table has been changed). In
+        addition table->stat_n_rows is adjusted with
+        each DML (e.g. ++ on row insert). Those
+        adjustments are not MVCC'ed and not even
+        reversed on rollback. So,
+        index->stat_n_diff_key_vals[] and
+        index->table->stat_n_rows could have been
+        calculated at different time. This is
+        acceptable. */
+```
+
+/* 【注】★ "**not MVCC'ed and not even reversed on rollback**" ——
+   `stat_n_rows` 的 DML 增减**既不 MVCC 也不随回滚回退**，这是官方承认的取舍。 */
+
+同一处的另一条——**为什么要把 `rec_per_key` 除以 2**：
+
+```cpp
+        ulong rec_per_key_int = static_cast<ulong>(
+            innodb_rec_per_key(index, (ulint)j, stats.records));
+
+        /* Since MySQL seems to favor table scans
+        too much over index searches, we pretend
+        index selectivity is 2 times better than
+        our estimate: */
+
+        rec_per_key_int = rec_per_key_int / 2;
+```
+
+/* 【注】★ 一个**有意注入的偏差**：因为优化器"似乎过于偏爱全表扫描"，所以人为把
+   索引选择性说好 2 倍。这条解释了为什么 EXPLAIN 的 rows 常常比实际偏小。
+   （后面 `if (rec_per_key_int == 0) rec_per_key_int = 1;` 保证不为 0。） */
+
+**根因 #14 —— range 估计被 `table_n_rows / 2` 裁剪**（`btr0cur.cc:5417-5430`）：
+
+```cpp
+      /* Do not estimate the number of rows in the range
+      to over 1 / 2 of the estimated rows in the whole
+      table */
+
+      if (n_rows > table_n_rows / 2 && !is_n_rows_exact) {
+        n_rows = table_n_rows / 2;
+
+        /* If there are just 0 or 1 rows in the table,
+        then we estimate all rows are in the range */
+
+        if (n_rows == 0) {
+          n_rows = table_n_rows;
+        }
+      }
+```
+
+**根因 #15 —— 重试 4 次后返回常数 10**（`btr0cur.cc:5179-5225`、`:5440-5452`）：
+
+```cpp
+/** If the tree gets changed too much between the two dives for the left
+and right boundary then btr_estimate_n_rows_in_range_low() will retry
+that many times before giving up and returning the value stored in
+rows_in_range_arbitrary_ret_val. */
+static const unsigned rows_in_range_max_retries = 4;
+
+/** We pretend that a range has that many records if the tree keeps changing
+for rows_in_range_max_retries retries while we try to estimate the records
+in a given range. */
+static const int64_t rows_in_range_arbitrary_ret_val = 10;
+```
+
+```cpp
+      if (slot1->page_no != slot2->page_no ||
+          slot1->page_level != slot2->page_level) {
+        /* If the tree keeps changing even after a
+        few attempts, then just return some arbitrary
+        number. */
+        if (nth_attempt >= rows_in_range_max_retries) {
+          return (rows_in_range_arbitrary_ret_val);
+        }
+```
+
+**根因 #4 —— "只是估算"的自述 + 最多读 10 页**（`btr0cur.cc:5082-5087`、`:5159-5177`）：
+
+```cpp
+  /* Do not read more than this number of pages in order not to hurt
+  performance with this code which is just an estimation. If we read
+  this many pages before reaching slot2->page_no then we estimate the
+  average from the pages scanned so far. */
+
+  constexpr uint32_t N_PAGES_READ_LIMIT = 10;
+```
+
+```cpp
+inexact:
+
+  *is_n_rows_exact = false;
+
+  /* We did interrupt before reaching slot2->page */
+
+  if (n_pages_read > 0) {
+    /* The number of pages on this level is
+    n_rows_on_prev_level, multiply it by the
+    average number of recs per page so far */
+    n_rows = n_rows_on_prev_level * n_rows / n_pages_read;
+  } else {
+    /* The tree changed before we could even
+    start with slot1->page_no */
+    n_rows = 10;
+  }
+```
+
+**根因 #10 —— 锁等待时采样页数减半重试**（`dict0stats.cc:1984-2003`）：
+
+```cpp
+static void dict_stats_analyze_index(
+    dict_index_t *index) /*!< in/out: index to analyze */
+{
+  uint64_t n_sample_pages = N_SAMPLE_PAGES(index);
+  while (n_sample_pages > 0 &&
+         !dict_stats_analyze_index_low(n_sample_pages, index)) {
+    /* aborted. retrying. */
+    ib::warn(ER_IB_MSG_STATS_SAMPLING_TOO_LARGE)
+        << "Detected too long lock waiting around " << index->table->name << "."
+        << index->name
+        << " stats_sample_pages. Retrying with the smaller value "
+        << n_sample_pages << ".";
+
+    /* Certain delay is needed for waiters to lock the index next. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+}
+```
+
+/* 【注】★ 注意循环变量：`n_sample_pages` 在失败时被**改成一半**（在
+   `dict_stats_analyze_index_low()` 内部的 `n_sample_pages = data->n_leaf_pages_to_analyze / 2;`），
+   所以重试一次采样就少一半——**误差方向是单向偏低**，不是随机抖动。 */
+
+**根因 #9 —— 树变了就放弃，未算完的前缀保留旧值**（`dict0stats.cc:1821-1831`）：
+
+```cpp
+    if (root_level != btr_height_get(index, &mtr)) {
+      /* Just quit if the tree has changed beyond
+      recognition here. The old stats from previous
+      runs will remain in the values that we have
+      not calculated yet. Initially when the index
+      object is created the stats members are given
+      some sensible values so leaving them untouched
+      here even the first time will not cause us to
+      read uninitialized memory later. */
+      break;
+    }
+```
+
+**根因 #11 —— delete-marked 的非确定性**（`dict0stats.cc:921-926`）：
+
+```cpp
+    /* Skip delete-marked records on the leaf level. If we
+    do not skip them, then ANALYZE quickly after DELETE
+    could count them or not (purge may have already wiped
+    them away) which brings non-determinism. We skip only
+    leaf-level delete marks because delete marks on
+    non-leaf level do not make sense. */
+```
+
+**外加一条"persistent 判定本身也不原子"**（`dict0stats.ic:72-85`）：
+
+```cpp
+  /* Because of the nature of this check (non-locking) it is possible
+  that a table becomes:
+  * PS-disabled immediately after this function has returned true or
+  * PS-enabled immediately after this function has returned false.
+  This means that it is possible that we do:
+  + dict_stats_update(DICT_STATS_RECALC_PERSISTENT) on a table that has
+    just been PS-disabled or
+  + dict_stats_update(DICT_STATS_RECALC_TRANSIENT) on a table that has
+    just been PS-enabled.
+  This is acceptable. ... */
+```
 
 ### 易混淆点
 

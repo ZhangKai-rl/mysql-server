@@ -73,6 +73,115 @@
 
 **4. 覆盖索引对二级索引是"弱化"的。** 二级索引记录没有 `DB_TRX_ID`，覆盖扫描只能做页级粗筛（`lock_sec_rec_cons_read_sees`），**不能回溯旧版本**——不确定时仍得回表。聚簇索引上的覆盖则能精确判定。
 
+### range 的区间表示：`QUICK_RANGE`
+
+★ `QUICK_RANGE_SELECT` **在 8.0.39 已不存在**（`sql/` 全树 0 命中）——8.0 后期做了
+**迭代器重构**：真名是 **`class IndexRangeScanIterator`**（`sql/range_optimizer/index_range_scan.h`），
+反向扫描子类 `ReverseIndexRangeScanIterator`。基类从 `QUICK_SELECT_I` 变成 `RowIDCapableRowIterator`。
+
+但 **`QUICK_RANGE` 这个结构体本身还在**（`sql/range_optimizer/range_optimizer.h:69-170`）：
+
+```cpp
+class QUICK_RANGE {
+ public:
+  uchar *min_key, *max_key;
+  uint16 min_length, max_length;
+
+  /// Stores bitwise-or'ed bits defined in enum key_range_flags.
+  uint16 flag;
+
+  /**
+    Stores one of the HA_READ_MBR_XXX items in enum ha_rkey_function, only
+    effective when flag has a GEOM_FLAG bit.
+  */
+  enum ha_rkey_function rkey_func_flag;
+  key_part_map min_keypart_map,  // bitmap of used keyparts in min_key
+      max_keypart_map;           // bitmap of used keyparts in max_key
+
+  QUICK_RANGE(); /* Full range */
+  ...
+  void make_min_endpoint(key_range *kr) {
+    kr->key = (const uchar *)min_key;
+    kr->length = min_length;
+    kr->keypart_map = min_keypart_map;
+    kr->flag = ((flag & NEAR_MIN) ? HA_READ_AFTER_KEY
+                                  : (flag & EQ_RANGE) ? HA_READ_KEY_EXACT
+                                                      : HA_READ_KEY_OR_NEXT);
+  }
+  ...
+  void make_max_endpoint(key_range *kr) {
+    kr->key = (const uchar *)max_key;
+    kr->length = max_length;
+    kr->keypart_map = max_keypart_map;
+    /*
+      We use READ_AFTER_KEY here because if we are reading on a key
+      prefix we want to find all keys with this prefix
+    */
+    kr->flag = (flag & NEAR_MAX ? HA_READ_BEFORE_KEY : HA_READ_AFTER_KEY);
+  }
+};
+```
+
+/* 【注】★ `make_max_endpoint` 那条注释解释了**为什么上界一律用 `HA_READ_AFTER_KEY`**：
+   按 key 前缀扫描时要"找出所有带该前缀的键"，所以上界必须取"下一个"。 */
+
+`flag` 的取值（`include/my_base.h:1077-1123`，**逐字完整**）：
+
+```cpp
+/* For key ranges */
+
+enum key_range_flags {
+  NO_MIN_RANGE = 1 << 0,  ///< from -inf
+  NO_MAX_RANGE = 1 << 1,  ///< to +inf
+  /*  X < key, i.e. not including the left endpoint */
+  NEAR_MIN = 1 << 2,
+  /* X > key, i.e. not including the right endpoint */
+  NEAR_MAX = 1 << 3,
+  /*
+    This flag means that index is a unique index, and the interval is
+    equivalent to "AND(keypart_i = const_i)", where all of const_i are
+    not NULLs.
+  */
+  UNIQUE_RANGE = 1 << 4,
+  /*
+    This flag means that the interval is equivalent to
+    "AND(keypart_i = const_i)", where not all key parts may be used
+    but all of const_i are not NULLs.
+  */
+  EQ_RANGE = 1 << 5,
+  /*
+    This flag has the same meaning as UNIQUE_RANGE, except that for at
+    least one keypart the condition is "keypart IS NULL".
+  */
+  NULL_RANGE = 1 << 6,
+  /**
+    This flag means that the index is an rtree index, and the interval is
+    specified using HA_READ_MBR_XXX defined in enum ha_rkey_function.
+  */
+  GEOM_FLAG = 1 << 7,
+  /* Deprecated, currently used only by NDB at row retrieval */
+  // Update: Seems to be unused, even by NDB
+  SKIP_RANGE = 1 << 8,
+  /*
+    Used to indicate that index dives can be skipped. This can happen when:
+    a) Query satisfies JOIN_TAB::check_skip_records_in_range_qualification. OR
+    b) Used together with EQ_RANGE to indicate that index statistics should be
+       used instead of sampling the index.
+  */
+  SKIP_RECORDS_IN_RANGE = 1 << 9,
+  /*
+    Keypart is reverse-ordered (DESC) and ranges needs to be scanned
+    backward. @see quick_range_seq_init, get_quick_keys.
+  */
+  DESC_FLAG = 1 << 10,
+};
+```
+
+/* 【注】★ 三个要点：① **`UNIQUE_RANGE` 与 `EQ_RANGE` 是两回事**——前者要求索引唯一
+   且所有 keypart 都用上；后者只要求"都是等值比较"。`records_in_range` 能否跳过
+   index dive 就看这两位。② **`SKIP_RECORDS_IN_RANGE`** 是"放弃 dive、改用统计"的标记，
+   与 `eq_range_index_dive_limit` 直接相关。③ **`DESC_FLAG`** 是 8.0 降序索引的产物。 */
+
 ### ★ MRR 为什么能带来收益：把随机 IO 换成顺序 IO
 
 MRR（Multi-Range Read）收集一批 rowid、**按 rowid 排序**后再回表。收益来源于一个物理约束：**顺序 IO 与随机 IO 的代价差一个数量级**。
@@ -301,6 +410,343 @@ if (clust_rec && (old_vers || ... || rec_get_deleted_flag(rec, ...))) {
 **回表的代价**：一次 B-tree 下降 + 一次随机页访问（MRR 要解决的正是它）+ 额外 latch（`mtr_has_extra_clust_latch`）+ 可能的版本回溯 + 复核 + ICP 场景下的**二次格式转换**（见下）。
 
 ---
+
+### 读一行：`IndexRangeScanIterator::Read()`
+
+★ 旧的 `QUICK_RANGE_SELECT::get_next()` 已不存在。真名（`sql/range_optimizer/index_range_scan.cc:352-382`）：
+
+```cpp
+int IndexRangeScanIterator::Read() {
+  MY_BITMAP *const save_read_set = table()->read_set;
+  MY_BITMAP *const save_write_set = table()->write_set;
+  DBUG_TRACE;
+
+  if (in_ror_merged_scan) {
+    /*
+      We don't need to signal the bitmap change as the bitmap is always the
+      same for this table()->file
+    */
+    table()->column_bitmaps_set_no_signal(&column_bitmap, &column_bitmap);
+  }
+
+  char *dummy;
+  int result = file->ha_multi_range_read_next(&dummy);
+
+  if (in_ror_merged_scan) {
+    /* Restore bitmaps set on entry */
+    table()->column_bitmaps_set_no_signal(save_read_set, save_write_set);
+    if (result == 0) {
+      file->position(table()->record[0]);
+    }
+  }
+  if (result == 0) {
+    if (m_examined_rows != nullptr) {
+      ++*m_examined_rows;
+    }
+    return 0;
+  }
+  return HandleError(result);
+}
+```
+
+/* 【注】★ 注意它**总是走 MRR 接口**（`ha_multi_range_read_next`），哪怕只有一个 range——
+   单 range 时由默认 MRR 实现（`handler::multi_range_read_next`）转发到 `read_range_first/next`。
+   这就是为什么 MRR 开关会影响几乎所有 range 扫描。 */
+
+### range 之间怎么跳
+
+**（a）QUICK_RANGE → KEY_MULTI_RANGE 的翻译**（`index_range_scan.cc:141-189`）：
+
+```cpp
+uint quick_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range) {
+  QUICK_RANGE_SEQ_CTX *ctx = reinterpret_cast<QUICK_RANGE_SEQ_CTX *>(rseq);
+
+  if (ctx->cur == ctx->last) return 1; /* no more ranges */
+
+  QUICK_RANGE *cur = *(ctx->cur);
+  key_range *start_key = &range->start_key;
+  key_range *end_key = &range->end_key;
+
+  start_key->key = cur->min_key;
+  start_key->length = cur->min_length;
+  start_key->keypart_map = cur->min_keypart_map;
+  start_key->flag =
+      ((cur->flag & NEAR_MIN)
+           ? HA_READ_AFTER_KEY
+           : (cur->flag & EQ_RANGE) ? HA_READ_KEY_EXACT : HA_READ_KEY_OR_NEXT);
+  end_key->key = cur->max_key;
+  end_key->length = cur->max_length;
+  end_key->keypart_map = cur->max_keypart_map;
+  /*
+    We use HA_READ_AFTER_KEY here because if we are reading on a key
+    prefix. We want to find all keys with this prefix.
+  */
+  end_key->flag =
+      (cur->flag & NEAR_MAX ? HA_READ_BEFORE_KEY : HA_READ_AFTER_KEY);
+  range->range_flag = cur->flag;
+  ctx->cur++;
+  assert(ctx->cur <= ctx->last);
+  return 0;
+}
+```
+
+/* 【注】★ 上面的 doxygen 注释还解释了一个细节：**DESC keypart 时"下一个 range"实际是
+   "前一个"**——`next` 的语义随排序方向翻转，为的是保持记录顺序正确。 */
+
+**（b）默认 MRR 实现里的推进**（`sql/handler.cc:6459-6508`）：
+
+```cpp
+  do {
+    /*
+      Do not call read_range_next() if its equality on a unique
+      index.
+    */
+    if (!((mrr_cur_range.range_flag & UNIQUE_RANGE) &&
+          (mrr_cur_range.range_flag & EQ_RANGE))) {
+      assert(!result || result == HA_ERR_END_OF_FILE);
+      result = read_range_next();
+      ...
+    } else {
+      if (was_semi_consistent_read()) goto scan_it_again;
+    }
+
+  start:
+    /* Try the next range(s) until one matches a record. */
+    while (!(range_res = mrr_funcs.next(mrr_iter, &mrr_cur_range))) {
+    scan_it_again:
+      result = read_range_first(
+          mrr_cur_range.start_key.keypart_map ? &mrr_cur_range.start_key
+                                              : nullptr,
+          mrr_cur_range.end_key.keypart_map ? &mrr_cur_range.end_key : nullptr,
+          mrr_cur_range.range_flag & EQ_RANGE, mrr_is_output_sorted);
+      if (result != HA_ERR_END_OF_FILE) break;
+    }
+  } while (((result == HA_ERR_END_OF_FILE) ||
+            (m_unique && (dup_found = filter_dup_records()))) &&
+           !range_res);
+```
+
+/* 【注】★ 那条 `Do not call read_range_next() if its equality on a unique index`
+   是**唯一索引等值查询**的短路优化：既然最多一条，没必要调 `read_range_next()`。 */
+
+### `records_in_range()`：优化器拿到的只是估算
+
+`ha_innobase::records_in_range()`（`ha_innodb.cc:16694-16811`，节选关键段）：
+
+```cpp
+/** Estimates the number of index records in a range.
+ @return estimated number of rows */
+
+ha_rows ha_innobase::records_in_range(
+    uint keynr,         /*!< in: index number */
+    key_range *min_key, /*!< in: start key value of the
+                        range, may also be 0 */
+    key_range *max_key) /*!< in: range end key val, may
+                        also be 0 */
+{
+  ...
+  m_prebuilt->trx->op_info = "estimating records in index range";
+  ...
+  if (mode1 != PAGE_CUR_UNSUPP && mode2 != PAGE_CUR_UNSUPP) {
+    if (dict_index_is_spatial(index)) {
+      /*Only min_key used in spatial index. */
+      n_rows = rtr_estimate_n_rows_in_range(index, range_start, mode1);
+    } else {
+      n_rows = btr_estimate_n_rows_in_range(index, range_start, mode1,
+                                            range_end, mode2);
+    }
+  } else {
+    n_rows = HA_POS_ERROR;
+  }
+  ...
+func_exit:
+
+  m_prebuilt->trx->op_info = (char *)"";
+
+  /* The MySQL optimizer seems to believe an estimate of 0 rows is
+  always accurate and may return the result 'Empty set' based on that.
+  The accuracy is not guaranteed, and even if it were, for a locking
+  read we should anyway perform the search to set the next-key lock.
+  Add 1 to the value to make sure MySQL does not make the assumption! */
+
+  if (n_rows == 0) {
+    n_rows = 1;
+  }
+
+  return (ha_rows)n_rows;
+}
+```
+
+/* 【注】★ 两个信息：① 函数头就写着 **`Estimates` / `estimated number of rows`**，
+   注释直言 "**The accuracy is not guaranteed**"；② 估算为 0 时**强行抬成 1**——
+   因为优化器会把 `rows=0` 当成事实而直接返回空集，这在加锁读下是错的（还要去设 next-key lock）。
+   ★ 空间索引走的是**另一个**估算函数 `rtr_estimate_n_rows_in_range()` 且**只用 min_key**。 */
+
+### ★ DS-MRR：把 rowid 排序后再回表
+
+`ha_innobase` 侧只是转发（`ha_innodb.cc:23464-23500`）：
+
+```cpp
+/****************************************************************************
+ DS-MRR implementation
+ ***************************************************************************/
+
+/**
+Multi Range Read interface, DS-MRR calls */
+int ha_innobase::multi_range_read_init(RANGE_SEQ_IF *seq, void *seq_init_param,
+                                       uint n_ranges, uint mode,
+                                       HANDLER_BUFFER *buf) {
+  m_ds_mrr.init(table);
+
+  return (m_ds_mrr.dsmrr_init(seq, seq_init_param, n_ranges, mode, buf));
+}
+
+int ha_innobase::multi_range_read_next(char **range_info) {
+  return (m_ds_mrr.dsmrr_next(range_info));
+}
+```
+
+**核心就在"收集 rowid → 排序 → 按序回表"**（`sql/handler.cc:6752-6828`，`dsmrr_fill_buffer()`）：
+
+```cpp
+int DsMrr_impl::dsmrr_fill_buffer() {
+  ...
+  /*
+    Set key_read to true since we only read fields from the index.
+    This ensures that any virtual columns are read from index and are not
+    attempted to be evaluated from base columns.
+    (Do not use TABLE::set_keyread() since the MRR implementation operates
+    with two handler objects, and set_keyread() would manipulate the keyread
+    property of the wrong handler. MRR sets the handlers' keyread properties
+    when initializing the MRR operation, independent of this call).
+  */
+  bool table_keyread_save = table->key_read;
+  table->key_read = true;
+
+  rowids_buf_cur = rowids_buf;
+  /*
+    Do not use ha_multi_range_read_next() as it would call the engine's
+    overridden multi_range_read_next() but the default implementation is wanted.
+  */
+  while ((rowids_buf_cur < rowids_buf_end) &&
+         !(res = h2->handler::multi_range_read_next(&range_info))) {
+    /* Put rowid, or {rowid, range_id} pair into the buffer */
+    h2->position(table->record[0]);
+    memcpy(rowids_buf_cur, h2->ref, h2->ref_length);
+    rowids_buf_cur += h2->ref_length;
+
+    if (is_mrr_assoc) {
+      memcpy(rowids_buf_cur, &range_info, sizeof(void *));
+      rowids_buf_cur += sizeof(void *);
+    }
+  }
+
+  // Restore key_read since the next read operation might read complete rows
+  table->key_read = table_keyread_save;
+  ...
+  /* Sort the buffer contents by rowid */
+  uint elem_size = h->ref_length + (int)is_mrr_assoc * sizeof(void *);
+  assert((rowids_buf_cur - rowids_buf) % elem_size == 0);
+
+  // Store the handler in a thread local variable so that it is available in the
+  // stateless comparator passed to qsort.
+  thread_local const handler *current_handler;
+  current_handler = h;
+
+  qsort(rowids_buf, (rowids_buf_cur - rowids_buf) / elem_size, elem_size,
+        [](const void *a, const void *b) {
+          return current_handler->cmp_ref(
+              static_cast<const unsigned char *>(a),
+              static_cast<const unsigned char *>(b));
+        });
+  ...
+}
+```
+
+/* 【注】★ 三处实现细节很值得记：
+   ① 填充阶段**强制 `key_read = true`**——只读索引列拿 rowid，不回表（否则就失去意义了）；
+   ② 注释特别警告"不要用 `TABLE::set_keyread()`"，因为 MRR 内部**有两个 handler 对象**（`h` 与 `h2`）；
+   ③ `qsort` 的比较器需要 handler，用了 **`thread_local`** 把 handler 传进无状态 lambda。 */
+
+排序后按 rowid 顺序回表（`dsmrr_next()`，`handler.cc:6830-6875`）：
+
+```cpp
+int DsMrr_impl::dsmrr_next(char **range_info) {
+  ...
+  if (use_default_impl) return h->handler::multi_range_read_next(range_info);
+
+  do {
+    if (rowids_buf_cur == rowids_buf_last) {
+      if (dsmrr_eof) {
+        res = HA_ERR_END_OF_FILE;
+        goto end;
+      }
+
+      res = dsmrr_fill_buffer();
+      if (res) goto end;
+    }
+    ...
+    rowid = rowids_buf_cur;
+    ...
+    res = h->ha_rnd_pos(table->record[0], rowid);
+    break;
+  } while (true);
+  ...
+}
+```
+
+/* 【注】★ 最后一行 `ha_rnd_pos()` 就是"磁盘扫描"的落点——**按 rowid 升序**逐条定位，
+   把随机 IO 变成顺序 sweep。 */
+
+#### 是否启用 DS-MRR：hint + 三个排除条件
+
+```cpp
+int DsMrr_impl::dsmrr_init(RANGE_SEQ_IF *seq_funcs, void *seq_init_param,
+                           uint n_ranges, uint mode, HANDLER_BUFFER *buf) {
+  ...
+  if (!hint_key_state(thd, table->pos_in_table_list, h->active_index,
+                      MRR_HINT_ENUM, OPTIMIZER_SWITCH_MRR) ||
+      mode & (HA_MRR_USE_DEFAULT_IMPL | HA_MRR_SORTED))  // DS-MRR doesn't sort
+  {
+    use_default_impl = true;
+    retval = h->handler::multi_range_read_init(seq_funcs, seq_init_param,
+                                               n_ranges, mode, buf);
+    return retval;
+  }
+```
+
+/* 【注】★ `// DS-MRR doesn't sort` —— 一句点破代价：**DS-MRR 会打乱记录顺序**，
+   所以要求有序输出的场景（`ORDER BY` 依赖索引序）自动回落到默认实现。 */
+
+成本启发式（`choose_mrr_impl()`，`handler.cc:6966-7044`）：
+
+```cpp
+  if (!(mrr_on || force_dsmrr_by_hints) ||
+      *flags & (HA_MRR_INDEX_ONLY | HA_MRR_SORTED) ||  // Unsupported by DS-MRR
+      (keyno == table->s->primary_key && h->primary_key_is_clustered()) ||
+      key_uses_partial_cols(table, keyno) ||
+      table->s->tmp_table != NO_TMP_TABLE) {
+    /* Use the default implementation, don't modify args: See comments  */
+    return true;
+  }
+
+  /*
+    If @@optimizer_switch has "mrr_cost_based" on, we should avoid
+    using DS-MRR for queries where it is likely that the records are
+    stored in memory. Since there is currently no way to determine
+    this, we use a heuristic:
+    a) if the storage engine has a memory buffer, DS-MRR is only
+       considered if the table size is bigger than the buffer.
+    b) if the storage engine does not have a memory buffer, DS-MRR is
+       only considered if the table size is bigger than 100MB.
+    c) Since there is an initial setup cost of DS-MRR, so it is only
+       considered if at least 50 records will be read.
+  */
+```
+
+/* 【注】★ 关键排除项：**主键（聚簇索引）不用 DS-MRR**——因为 InnoDB 聚簇索引的
+   rowid 就是主键，按 rowid 排序等于按主键排序，而主键扫描本来就是顺序的，
+   再排一次纯属浪费。这条解释了为什么 MRR 通常只在**二级索引回表**时才有收益。 */
 
 ### 读路径优化（执行计划可见）
 
@@ -590,6 +1036,194 @@ result = table()->file->ha_read_range_first(&start_key, &end_key, ..., true);
 InnoDB 侧可观测：`MONITOR_ICP_ATTEMPTS` / `MONITOR_ICP_MATCH` / `MONITOR_ICP_NO_MATCH` / `MONITOR_ICP_OUT_OF_RANGE`（通过 `innodb_monitor_enable` 打开）。
 
 ---
+
+### ICP 的接口：`idx_cond_push`
+
+`sql/handler.h:5908-5967`——注释把"下推协议"讲得很清楚（**引擎可以只接一部分**）：
+
+```cpp
+  /**
+    Push down an index condition to the handler.
+
+    The server will use this method to push down a condition it wants
+    the handler to evaluate when retrieving records using a specified
+    index. The pushed index condition will only refer to fields from
+    this handler that is contained in the index (but it may also refer
+    to fields in other handlers). Before the handler evaluates the
+    condition it must read the content of the index entry into the
+    record buffer.
+
+    The handler is free to decide if and how much of the condition it
+    will take responsibility for evaluating. Based on this evaluation
+    it should return the part of the condition it will not evaluate.
+    If it decides to evaluate the entire condition it should return
+    NULL. If it decides not to evaluate any part of the condition it
+    should return a pointer to the same condition as given as argument.
+
+    @param keyno    the index number to evaluate the condition on
+    @param idx_cond the condition to be evaluated by the handler
+
+    @return The part of the pushed condition that the handler decides
+            not to evaluate
+   */
+
+  virtual Item *idx_cond_push(uint keyno [[maybe_unused]], Item *idx_cond) {
+    return idx_cond;
+  }
+
+  /** Reset information about pushed index conditions */
+  virtual void cancel_pushed_idx_cond() {
+    pushed_idx_cond = nullptr;
+    pushed_idx_cond_keyno = MAX_KEY;
+    in_range_check_pushed_down = false;
+  }
+```
+
+成员声明（`sql/handler.h:4501-4514`）：
+
+```cpp
+  const Item *pushed_cond;
+
+  Item *pushed_idx_cond;
+  uint pushed_idx_cond_keyno; /* The index which the above condition is for */
+```
+
+/* 【注】★ 协议的核心是**返回值**：返回 `NULL` = 引擎全包；返回原条件 = 一点不接；
+   返回部分 = 剩下的由 server 层继续过滤。这就是"**为什么值得为 ICP 破坏分层**"——
+   它换来的是"引擎在读索引记录后、回表前就能过滤掉不满足的行"，省掉大量回表。 */
+
+★ **纠错**：`engine_condition_pushdown` 这个通用入口真名是 **`handler::cond_push()`**
+（`sql/handler.h:5928`）；ICP 专用的是 `idx_cond_push()`。SQL 侧调用方是
+**`QEP_TAB::push_index_cond()`**（`sql/sql_select.cc:2913-3060`；声明 `sql/sql_executor.h:347`）。
+`sql/opt_range.cc` **不存在**（真名 `sql/range_optimizer/range_optimizer.cc`）。
+
+### 覆盖索引：`key_read` 与 `HA_KEYREAD_ONLY`
+
+★ `HA_KEYREAD_ONLY` 是 **`index_flags()` 的位（= 64）**，不是 `Table_flags`：
+
+```cpp
+#define HA_READ_NEXT 1 /* TODO really use this flag */
+#define HA_READ_PREV 2
+#define HA_READ_ORDER 4
+#define HA_READ_RANGE 8
+#define HA_ONLY_WHOLE_INDEX 16
+#define HA_TABLE_SCAN_ON_NULL 32
+#define HA_KEYREAD_ONLY 64
+#define HA_KEY_SCAN_NOT_ROR 128
+#define HA_DO_INDEX_COND_PUSHDOWN 256 /* Supports Index Condition Pushdown */
+```
+
+`TABLE::key_read` 的使用现场（前面 DS-MRR 里见过一次，这次是"覆盖索引"的正主）——
+`dsmrr_fill_buffer()` 里那段注释：
+
+```cpp
+  /*
+    Set key_read to true since we only read fields from the index.
+    This ensures that any virtual columns are read from index and are not
+    attempted to be evaluated from base columns.
+    (Do not use TABLE::set_keyread() since the MRR implementation operates
+    with two handler objects, ...)
+  */
+```
+
+/* 【注】★ `key_read` 的作用就是"**只从索引里取列**"。副作用注释说得很明确：
+   虚拟列也会**直接从索引取**，而**不会**从基列重新计算。 */
+
+`records_per_key` 与覆盖索引无关，但 FTS / SPATIAL 会被强制设成 1.0
+（`ha_innodb.cc:17412-17472`）：
+
+```cpp
+      for (j = 0; j < key->actual_key_parts; j++) {
+        if ((key->flags & HA_FULLTEXT) || (key->flags & HA_SPATIAL)) {
+          /* The record per key does not apply to
+          FTS or Spatial indexes. */
+          key->set_records_per_key(j, 1.0f);
+          continue;
+        }
+```
+
+/* 【注】★ 一句 `The record per key does not apply to FTS or Spatial indexes`——
+   这两类索引**没有"每个键值对应多少行"的概念**（倒排索引按 word、R-tree 按 MBR），
+   所以一律填 1.0。 */
+
+### 注册原文（`sql/sys_vars.cc`）
+
+`optimizer_switch` 的完整 flag 表与默认值（真名与顺序请以此为准）：
+
+```cpp
+static const char *optimizer_switch_names[] = {
+    "index_merge", "index_merge_union", "index_merge_sort_union",
+    "index_merge_intersection", "index_merge_sort_intersection",
+    "engine_condition_pushdown", "index_condition_pushdown", "mrr",
+    "mrr_cost_based", "block_nested_loop", "batched_key_access",
+    "materialization", "semijoin", "loosescan", "firstmatch", "duplicateweedout",
+    "subquery_materialization_cost_based", "use_index_extensions",
+    "condition_fanout_filter", "derived_merge", "use_invisible_indexes",
+    "skip_scan", "hash_join", "subquery_to_derived", "prefer_ordering_index",
+    "hypergraph_optimizer", "derived_condition_pushdown", NullS};
+```
+
+```cpp
+static Sys_var_flagset Sys_optimizer_switch(
+    "optimizer_switch",
+    "optimizer_switch=option=val[,option=val...], where option [=val] "
+    "is one of {index_merge[={on|off}], index_merge_union[={on|off}], "
+    "index_merge_sort_union[={on|off}], index_merge_intersection[={on|off}], "
+    "index_merge_sort_intersection[={on|off}], "
+    "engine_condition_pushdown[={on|off}], "
+    "index_condition_pushdown[={on|off}], mrr[={on|off}], "
+    "mrr_cost_based[={on|off}], block_nested_loop[={on|off}], "
+    "batched_key_access[={on|off}], materialization[={on|off}], "
+    "semijoin[={on|off}], loosescan[={on|off}], firstmatch[={on|off}], "
+    "duplicateweedout[={on|off}], "
+    "subquery_materialization_cost_based[={on|off}], "
+    "use_index_extensions[={on|off}], condition_fanout_filter[={on|off}], "
+    "derived_merge[={on|off}], use_invisible_indexes[={on|off}], "
+    "skip_scan[={on|off}], hash_join[={on|off}], "
+    "subquery_to_derived[={on|off}], prefer_ordering_index[={on|off}], "
+    "hypergraph_optimizer[={on|off}], "
+    "derived_condition_pushdown[={on|off}]}",
+    SESSION_VAR(optimizer_switch), CMD_LINE(REQUIRED_ARG),
+    optimizer_switch_names, DEFAULT(optimizer_switch_default));
+```
+
+/* 【注】★ 与本篇直接相关的四个：`mrr`(on) / `mrr_cost_based`(on) /
+   `index_condition_pushdown`(on) / `batched_key_access`(off)。
+   ★ 注意 `engine_condition_pushdown` 与 `index_condition_pushdown` 是**两个独立的开关**——
+   前者是通用的条件下推，后者才是 ICP。 */
+
+`eq_range_index_dive_limit`：
+
+```cpp
+static Sys_var_ulong Sys_eq_range_index_dive_limit(
+    "eq_range_index_dive_limit",
+    "The optimizer will use existing index statistics instead of doing "
+    "index dives for equality ranges if the number of equality ranges "
+    "for the index is larger than or equal to this number. "
+    "If set to 0, index dives are always used.",
+    SESSION_VAR(eq_range_index_dive_limit), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(0, UINT_MAX), DEFAULT(200), BLOCK_SIZE(1));
+```
+
+/* 【注】★ 这条与前面 `SKIP_RECORDS_IN_RANGE` 标志对上了：等值 range 数 ≥ 200 时
+   放弃 index dive，改用 `records_per_key` 估算——**这是优化器精度与优化耗时之间的
+   显式权衡**（`0` = 永远 dive，精度优先）。 */
+
+`read_rnd_buffer_size`（MRR 的 rowid 缓冲区就是它）：
+
+```cpp
+static Sys_var_ulong Sys_read_rnd_buff_size(
+    "read_rnd_buffer_size",
+    "When reading rows in sorted order after a sort, the rows are read "
+    "through this buffer to avoid a disk seeks",
+    SESSION_VAR(read_rnd_buff_size), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(8192, UINT_MAX32), DEFAULT(262144), BLOCK_SIZE(4096));
+```
+
+/* 【注】★ DS-MRR 的 `mrr_buf_size` 就是从 `read_rnd_buff_size` 拷来的
+   （前面 `IndexRangeScanIterator` 成员注释写着 `uint mrr_buf_size; /* copy from
+   thd->variables.read_rnd_buff_size */`）。**默认 256 KB**，按 `ref_length(8B) +
+   is_mrr_assoc*8B` 算，约能装 1.6 万个 rowid。 */
 
 ## Misc
 

@@ -102,6 +102,7 @@
 | [check_table.md](check_table.md) | A（按层分节） | **CHECK TABLE 全链路**：ADMIN 语句家族（`mysql_admin_table` 一框架四兄弟 + 成员函数指针分派）、check_opt 两套位图（flags/sql_flags）与四档语义、handler 契约与 `HA_ADMIN_*` 全清单、★ InnoDB `ha_innobase::check` 三段流程完整贴码（RR 强制提升/dummy template/结构校验失败不落标 vs 行级失败才 `dict_set_corrupted` 的不对称）、行级扫描器（相邻判序/重复键/含 NULL 放行/并行分片重置）、Msg_type 聚合、REPAIR 边界（InnoDB 无 repair、TRY_ALTER=ALTER 重建的源码依据）、FOR UPGRADE、锁语义、6 条误解 |
 | [compression.md](compression.md) | 全景地图（跨机制合集） | **压缩全景**：9 个机制共用 3 算法库的总表（page_zip / TPC / ZBLOB / FTS 单词流 / binlog zstd / 协议压缩 / COMPRESS() / clone 两套）+ 算法库接入清单（zlib-1.2.13/zstd-1.5.5/lz4-1.9.4 调用点）+ ★ **不存在清单**（字段/记录/redo/undo 压缩等 Percona-MariaDB 特性三重证据）+ 6 条常见误解；深度剖析落在各归属文档（btr/fil/lob/fts/binlog/authentication/clone） |
 | [auto_increment.md](auto_increment.md) | A（按层分节） | 自增列全链路：三档 AUTOINC 锁、区间分配、计数器持久化 |
+| [sequence_engine.md](sequence_engine.md) | **外部实现（非社区特性）** | **AliSQL Sequence Engine**：逻辑引擎 + 一行 InnoDB 基表；`quick_read` / `reload_cache` 的 cache 滚动与"基表 nextval ≠ 内存 nextval"、★ 自治事务（NEXTVAL 不随事务回滚）、`thd->sequences` 会话级 CURRVAL；源码取自 AliSQL-5.6-master，**社区版 8.0.39 无任何 Sequence 符号**；末尾列出未核实项 |
 | [generated_columns.md](generated_columns.md) | B（生命周期） | 生成列全链路：求值链路、虚拟列索引、隐藏生成列家族 |
 
 ## 什么时候该建新篇

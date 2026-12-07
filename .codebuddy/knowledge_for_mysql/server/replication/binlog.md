@@ -3586,7 +3586,7 @@ SYNC    sync_binlog_file(false)
 
 | 厂商 | 开关 / 参数 | 触发阈值 | 备注 |
 |---|---|---|---|
-| 腾讯云 TXSQL | `txsql_non_blocking_binlog_threshold` | 默认 `UINT64_MAX`（关闭），可设 ≥ 134217728（128MB） | 事务 binlog 量 ≥ 阈值即启用，需工单申请 |
+| 某云厂商分支 | 厂商自定义阈值参数 | 默认关闭，可设 ≥ 128MB | 事务 binlog 量 ≥ 阈值即启用 |
 | PolarDB MySQL | `loose_enable_large_trx_optimization` | — | 官方文档另有专章（`loose_enable_large_trx_optimization` 系列参数） |
 | AliSQL / MariaDB 11.x | 同类 rename 方案 | 参考 MariaDB-11.7 官方说明 | 与 PolarDB 思路同源 |
 
@@ -3669,7 +3669,7 @@ BGC 三阶段（FLUSH / SYNC / COMMIT）里，follower 线程在进入 stage 失
 
 **业界优化方案（非官方，见「业界 binlog 优化方案」章）**
 
-- 腾讯云 MySQL「大事务提交 binlog 优化」：`txsql_non_blocking_binlog_threshold` 参数（cloud.tencent.com/document/product/236/127571）
+- 某云厂商 MySQL「大事务提交 binlog 优化」：按事务 binlog 量阈值启用（参数名随厂商而定）
 - PolarDB MySQL「Binlog 大事务优化」：`loose_enable_large_trx_optimization`（墨天轮《PolarDB MySQL版Binlog大事务优化方案》）
 - 宋立兵《MySQL 大事务提交优化》/《MySQL 大事务的 Binlog 传输优化》（AliSQL rename 方案与执行期实时传输）
 - 鲲鹏 BoostDB《MySQL Binlog拆锁优化 特性指南》（BGC 三阶段拆锁）

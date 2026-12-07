@@ -45,7 +45,7 @@
 6.5 [stall 检测三家源码级辨析](#65-stall-检测三家源码级辨析)
 6.6 [防饿死三家源码级辨析](#66-防饿死三家源码级辨析)
 7. [死锁：经典案例与三家对策](#c7)
-8. [行业演进：AliSQL 与 TXSQL](#c8)
+8. [行业演进：AliSQL 与商业分支](#c8)
 
 ---
 
@@ -128,11 +128,11 @@ MariaDB/Percona 选择编译进内核，MySQL 选择插件。
 
 三家都用 `thread_id % group_count`，**都不考虑负载**。dbkernel 评价："繁忙的连接可能会恰巧被分配到相同的线程组，从而导致负载不均衡"。
 
-不做的原因是**成本**：维护全局负载序列需要全局锁（TXSQL 原文："线程组每处理完一次任务都可能需要更新自身的状态，并在全局锁的保护下更新其在全局负载序列中的位置，如此一来对性能的影响势必较大"）。
+不做的原因是**成本**：维护全局负载序列需要全局锁（该分支的实现说明："线程组每处理完一次任务都可能需要更新自身的状态，并在全局锁的保护下更新其在全局负载序列中的位置，如此一来对性能的影响势必较大"）。
 
-> 只有 TXSQL 做了局部负载均衡（只与相邻 1-2 个组比较），MariaDB 只在 `thread_pool_size` 变化时做 `change_group` 迁移。
+> 只有该分支做了局部负载均衡（只与相邻 1-2 个组比较），MariaDB 只在 `thread_pool_size` 变化时做 `change_group` 迁移。
 
-**源码落点**：`start_io`（2.9 / 3.6）里就是一句 `thread_id % group_count`——**没有任何负载查询**。对照 TXSQL 需要维护全局负载序列并在全局锁保护下更新位置（3.6 节引述），成本差异一目了然。MySQL 26.7 侧对应的是 `assign_connection_to_thread_group` 的 round-robin（同样是纯取模，不考虑负载）。
+**源码落点**：`start_io`（2.9 / 3.6）里就是一句 `thread_id % group_count`——**没有任何负载查询**。对照该分支需要维护全局负载序列并在全局锁保护下更新位置（3.6 节引述），成本差异一目了然。MySQL 26.7 侧对应的是 `assign_connection_to_thread_group` 的 round-robin（同样是纯取模，不考虑负载）。
 
 ### 理论溯源
 
@@ -161,6 +161,219 @@ MariaDB/Percona 选择编译进内核，MySQL 选择插件。
 > **Percona 的 `static_assert` 比 MariaDB 的 `pad` 更硬**：直接把结构体尺寸钉死，编译期就能发现布局变化。
 
 ---
+
+### MariaDB 数据结构（`threadpool_generic.h:56-151`）
+
+```c
+/* Per-thread structure for workers */
+struct worker_thread_t
+{
+  ulonglong  event_count; /* number of request handled by this thread */
+  thread_group_t* thread_group;
+  worker_thread_t* next_in_list;
+  worker_thread_t** prev_in_list;
+  mysql_cond_t  cond;
+  bool          woken;
+};
+...
+struct TP_connection_generic :public TP_connection
+{
+  ...
+  thread_group_t* thread_group;
+  TP_connection_generic* next_in_queue;
+  TP_connection_generic** prev_in_queue;
+  ulonglong abs_wait_timeout;
+  ulonglong enqueue_time;
+  TP_file_handle fd;
+  bool bound_to_poll_descriptor;
+  int waiting;
+  bool fix_group;
+};
+...
+const int NQUEUES = 2; /* We have high and low priority queues*/
+
+enum class operation_origin
+{
+  WORKER,
+  LISTENER
+};
+
+struct thread_group_counters_t
+{
+  ulonglong thread_creations;
+  ulonglong thread_creations_due_to_stall;
+  ulonglong wakes;
+  ulonglong wakes_due_to_stall;
+  ulonglong throttles;
+  ulonglong stalls;
+  ulonglong dequeues[2];
+  ulonglong polls[2];
+};
+
+struct thread_group_t
+{
+  mysql_mutex_t mutex;
+  connection_queue_t queues[NQUEUES];
+  worker_list_t waiting_threads;
+  worker_thread_t* listener;
+  pthread_attr_t* pthread_attr;
+  TP_file_handle  pollfd;
+  int  thread_count;
+  int  active_thread_count;
+  int  connection_count;
+  /* Stats for the deadlock detection timer routine.*/
+  int io_event_count;
+  int queue_event_count;
+  ulonglong last_thread_creation_time;
+  int  shutdown_pipe[2];
+  bool shutdown;
+  bool stalled;
+  thread_group_counters_t counters;
+  char pad[CPU_LEVEL1_DCACHE_LINESIZE];
+};
+```
+
+★ **不存在 `TP_QUEUE_HIGH` / `TP_QUEUE_LOW`**。优先级是 `enum TP_PRIORITY`，并**直接当数组下标**用：
+
+```c
+enum  TP_PRIORITY {
+  TP_PRIORITY_HIGH,
+  TP_PRIORITY_LOW,
+  TP_PRIORITY_AUTO
+};
+```
+
+```c
+/* Dequeue element from a workqueue */
+
+static TP_connection_generic *queue_get(thread_group_t *thread_group)
+{
+  DBUG_ENTER("queue_get");
+  thread_group->queue_event_count++;
+  TP_connection_generic *c;
+  for (int i=0; i < NQUEUES;i++)
+  {
+    c= thread_group->queues[i].pop_front();
+    if (c)
+      DBUG_RETURN(c);
+  }
+  DBUG_RETURN(0);
+}
+
+static bool is_queue_empty(thread_group_t *thread_group)
+{
+  for (int i=0; i < NQUEUES; i++)
+  {
+    if (!thread_group->queues[i].is_empty())
+      return false;
+  }
+  return true;
+}
+```
+
+/* 【注】★ `TP_PRIORITY_HIGH = 0` 意味着 **`queues[0]` 就是高优先队列**，
+   for 循环从 0 开始 ⇒ 高优先天然先出队。`TP_QUEUE_*` 在两家源码里均 0 命中。 */
+
+THD 的绑定方式（**THD 是 `TP_connection` 的成员**，继承到 `TP_connection_generic`）：
+
+```c
+/*
+  Connection structure, encapsulates THD + structures for asynchronous
+  IO and pool.
+
+  Platform specific parts are specified in subclasses called connection_t,
+  inside threadpool_win.cc and threadpool_unix.cc
+*/
+struct TP_connection
+{
+  THD*        thd;
+  CONNECT*    connect;
+  TP_STATE    state;
+  TP_PRIORITY priority;
+  TP_connection(CONNECT *c) :
+    thd(0),
+    connect(c),
+    state(TP_STATE_IDLE),
+    priority(TP_PRIORITY_HIGH)
+  {}
+```
+
+### Percona 数据结构（`threadpool_unix.cc:94-152`，**定义在 .cc 里不在 .h**）
+
+```c
+struct connection_t {
+  THD *thd;
+  thread_group_t *thread_group;
+  connection_t *next_in_queue;
+  connection_t **prev_in_queue;
+  ulonglong abs_wait_timeout;
+  bool logged_in;
+  bool bound_to_poll_descriptor;
+  bool waiting;
+  uint tickets;
+};
+...
+struct alignas(128) thread_group_t {
+  mysql_mutex_t mutex;
+  connection_queue_t queue;
+  connection_queue_t high_prio_queue;
+  worker_list_t waiting_threads;
+  worker_thread_t *listener;
+  pthread_attr_t *pthread_attr;
+  int pollfd;
+  int thread_count;
+  int active_thread_count;
+  int connection_count;
+  int waiting_thread_count;
+  /* Stats for the deadlock detection timer routine.*/
+  int io_event_count;
+  int queue_event_count;
+  ulonglong last_thread_creation_time;
+  int shutdown_pipe[2];
+  bool shutdown;
+  bool stalled;
+  char padding[328];
+};
+
+static_assert(sizeof(thread_group_t) == 512,
+              "sizeof(thread_group_t) must be 512 to avoid false sharing");
+
+static thread_group_t all_groups[MAX_THREAD_GROUPS];
+static uint group_count;
+```
+
+THD 反查走 `event_scheduler.data`（**不是成员持有**）：
+
+```c
+void tp_wait_begin(THD *thd, int type [[maybe_unused]]) {
+  DBUG_ENTER("tp_wait_begin");
+  assert(thd);
+  connection_t *connection = (connection_t *)thd->event_scheduler.data;
+  if (connection) {
+    assert(!connection->waiting);
+    connection->waiting = true;
+    wait_begin(connection->thread_group);
+  }
+  DBUG_VOID_RETURN;
+}
+```
+
+### 字段差异对照
+
+| 维度 | MariaDB (12.3.3) | Percona |
+|---|---|---|
+| 连接结构 | `TP_connection_generic : TP_connection`（继承，`THD *thd` 是基类成员） | `connection_t`（无继承），靠 `thd->event_scheduler.data` 反查 |
+| 队列表示 | `queues[NQUEUES]`，`NQUEUES=2`，下标即 `TP_PRIORITY` | 具名双队列 `queue` + `high_prio_queue` |
+| 独有字段 | `enqueue_time`（kickup 计时）、`fd`（缓存）、`fix_group` | `tickets`（高优先票）、`logged_in` |
+| group 统计 | `thread_group_counters_t counters`（`dequeues[2]`/`polls[2]` 按 worker/listener 区分） | **无 counters** |
+| 等待线程计数 | 无（用 `waiting_threads.elements()`） | `waiting_thread_count`（`too_many_busy_threads()` 用它） |
+| 防伪共享 | `char pad[CPU_LEVEL1_DCACHE_LINESIZE]` | `alignas(128)` + `padding[328]` + `static_assert(sizeof==512)` |
+| 组数组 | 堆上 `all_groups`，`threadpool_max_size = MAX(threadpool_size,128)` | 静态 `all_groups[MAX_THREAD_GROUPS]`，`MAX_THREAD_GROUPS=1024` |
+
+/* 【注】★ Percona 那句 `static_assert(sizeof == 512)` 是很实在的一次**工程自觉**：
+   thread_group_t 是**每核高频写**的结构，跨核 false sharing 代价极高，
+   所以硬性对齐到 512 字节并用 static_assert 防止后人改结构时破坏对齐。
+   MariaDB 只用了 `pad[CPU_LEVEL1_DCACHE_LINESIZE]` 而没有 size 断言。 */
 
 ## 1.5 三家设计哲学对照（为什么各自长成这样）
 
@@ -207,6 +420,282 @@ Percona 是 MariaDB 的移植（血缘见第 1 章），它的设计目标是**�
 | **Percona** | **自适应 + 准入控制** | `oversubscribe` + `busy` 计数双判定 | 继承 MariaDB 的 2 线程保证 | `high_prio_tickets` 票据 |
 
 > 这张表是理解三家差异的骨架：**同样的"线程池"三个字，底下是三种不同的治理思路**。MySQL 相信"精确限制事务数能压住争用"；MariaDB 相信"池自己会伸缩到合适大小"；Percona 在 MariaDB 基础上加了"饱和时主动拒绝"。
+
+★ **先纠正一处**：`threadpool_generic.cc`（MariaDB）与 `threadpool_unix.cc`（Percona）**文件头都没有"设计目标/原理总注释"**（第 1 行起是 GPL 头，紧跟 include）。所谓"MariaDB 官方四条设计目标"在源码里 **0 命中**（已 grep `goal`/`objectives`/`principle`/`design`）。可引用的设计论述是**源码内分散的注释块**——下面三块就是它们。
+
+### MariaDB 设计依据①：异步 IO 模型（ET + ONESHOT）
+
+`threadpool_generic.cc:127-171`：
+
+```c
+/**
+ Asynchronous network IO.
+
+ We use native edge-triggered network IO multiplexing facility.
+ This maps to different APIs on different Unixes.
+
+ Supported are currently Linux with epoll, Solaris with event ports,
+ OSX and BSD with kevent, Windows with IOCP. All those API's are used with one-shot flags
+ (the event is signalled once client has written something into the socket,
+ then socket is removed from the "poll-set" until the  command is finished,
+ and we need to re-arm/re-register socket)
+
+ No implementation for poll/select is currently provided.
+
+ The API closely resembles all of the above mentioned platform APIs
+ and consists of following functions.
+...（省略 io_poll_create / associate_fd / disassociate_fd / start_read / wait 逐条说明）...
+ On Linux: epoll_wait()
+*/
+```
+
+```c
+int io_poll_associate_fd(TP_file_handle pollfd, TP_file_handle fd, void *data, void*)
+{
+  struct epoll_event ev;
+  ev.data.u64= 0; /* Keep valgrind happy */
+  ev.data.ptr= data;
+  ev.events=  EPOLLIN|EPOLLET|EPOLLERR|EPOLLRDHUP|EPOLLONESHOT;
+  return epoll_ctl(pollfd, EPOLL_CTL_ADD,  fd, &ev);
+}
+```
+
+/* 【注】★ `EPOLLET | EPOLLONESHOT` 是 thread group 能成立的前提：
+   ONESHOT 保证**一个 socket 同时只会被一个线程取到**，
+   天然避免了"多组同时被唤醒处理同一连接"的惊群，也就不需要额外的分发锁。 */
+
+### MariaDB 设计依据②：listener 的 Q1/Q2 决策（避免唤醒）
+
+`threadpool_generic.cc:755-796`——这段是全篇最有价值的权衡论述，值得逐字读：
+
+```c
+    /*
+     We got some network events and need to make decisions : whether
+     listener should handle events and whether or not any wake worker
+     threads so they can handle events.
+
+     Q1 : Should listener handle an event itself, or put all events into
+     queue  and let workers handle the events?
+
+     Solution :
+     Generally, listener that handles events itself is preferable. We do not
+     want listener thread to change its state from waiting  to running too
+     often, Since listener has just woken from poll, it better uses its time
+     slice and does some work. Besides, not handling events means they go to
+     the  queue, and often to wake another worker must wake up to handle the
+     event. This is not good, as we want to avoid wakeups.
+
+     The downside of listener that also handles queries is that we can
+     potentially leave thread group  for long time not picking the new
+     network events. It is not  a major problem, because this stall will be
+     detected  sooner or later by  the timer thread. Still, relying on timer
+     is not always good, because it may "tick" too slow (large timer_interval)
+
+     We use following strategy to solve this problem - if queue was not empty
+     we suspect flood of network events and listener stays, Otherwise, it
+     handles a query.
+
+     Q2: If queue is not empty, how many workers to wake?
+
+     Solution:
+     We generally try to keep one thread per group active (threads handling
+     queries are considered active, unless they stuck in inside some "wait")
+     Thus, we will wake only one worker, and only if there is not active
+     threads currently,and listener is not going to handle a query. When we
+     don't wake, we hope that  currently active  threads will finish fast and
+     handle the queue. If this does  not happen, timer thread will detect stall
+     and wake a worker.
+
+     NOTE: Currently nothing is done to detect or prevent long queuing times.
+     A solution for the future would be to give up "one active thread per
+     group" principle, if events stay  in the queue for too long, and just wake
+     more workers.
+    */
+```
+
+实现落点（紧跟其后，`:798-832`）：
+
+```c
+    bool listener_picks_event=is_queue_empty(thread_group) && !threadpool_dedicated_listener;
+    queue_put(thread_group, ev, cnt);
+    if (listener_picks_event)
+    {
+      /* Handle the first event. */
+      retval= queue_get(thread_group, operation_origin::LISTENER);
+      mysql_mutex_unlock(&thread_group->mutex);
+      break;
+    }
+
+    if(thread_group->active_thread_count==0)
+    {
+      /* We added some work items to queue, now wake a worker. */
+      if(wake_thread(thread_group, false))
+      {
+        /*
+          Wake failed, hence groups has no idle threads. Now check if there are
+          any threads in the group except listener.
+        */
+        if(thread_group->thread_count == 1)
+        {
+           /* ...（thread_count==1 即只有 listener，直接 create_worker，不等 timer）... */
+           create_worker(thread_group, false);
+        }
+      }
+    }
+```
+
+/* 【注】★ 三条设计原则在这里讲得很直白：① **避免唤醒**（wakeup 是主要成本）；
+   ② listener **顺手干一个查询**（刚被唤醒，时间片还在手里）；
+   ③ **一组只保一个活跃线程**，其余交给 timer 兜底。
+   末尾那条 NOTE 是作者的自我批评：目前没有防"长时间排队"的机制。 */
+
+### MariaDB 设计依据③：线程创建节流与"至少 2 线程防死锁"
+
+```c
+/**
+  Creates a new worker thread.
+  thread_mutex must be held when calling this function
+
+  NOTE: in rare cases, the number of threads can exceed
+  threadpool_max_threads, because we need at least 2 threads
+  per group to prevent deadlocks (one listener + one worker)
+*/
+```
+
+```c
+/**
+ Calculate microseconds throttling delay for thread creation.
+
+ The value depends on how many threads are already in the group:
+ small number of threads means no delay, the more threads the larger
+ the delay.
+
+ The actual values were not calculated using any scientific methods.
+ They just look right, and behave well in practice.
+*/
+
+#define THROTTLING_FACTOR (threadpool_stall_limit/std::max(DEFAULT_THREADPOOL_STALL_LIMIT,threadpool_stall_limit))
+```
+
+/* 【注】★ 两句都值得记住：`threadpool_max_threads` 是**软上限**（防死锁优先于限流）；
+   节流参数"没有科学依据，只是看起来对"——这是罕见的、作者自己承认的调参。 */
+
+### Percona 的增量：五处"为什么这样改"
+
+```c
+/*
+   Checks if a given connection is eligible to enter the high priority queue
+   based on its current thread_pool_high_prio_mode value, available high
+   priority tickets and transactional state and whether any locks are held.
+*/
+
+inline bool connection_is_high_prio(const connection_t &c) noexcept {
+  const ulong mode = c.thd->variables.threadpool_high_prio_mode;
+
+  return c.thd->is_admin_connection() ||  // Admin connection is high prio
+         (mode == TP_HIGH_PRIO_MODE_STATEMENTS) ||
+         (mode == TP_HIGH_PRIO_MODE_TRANSACTIONS && c.tickets > 0 &&
+          (thd_is_transaction_active(c.thd) ||
+           c.thd->variables.option_bits & OPTION_TABLE_LOCK ||
+           c.thd->locked_tables_mode != LTM_NONE ||
+           c.thd->mdl_context.has_locks() ||
+           c.thd->global_read_lock.is_acquired() ||
+           c.thd->backup_tables_lock.is_acquired() ||
+           c.thd->mdl_context.has_locks(MDL_key::USER_LEVEL_LOCK) ||
+           c.thd->mdl_context.has_locks(MDL_key::LOCKING_SERVICE)));
+}
+```
+
+/* 【注】★ 这是 Percona 相对 MariaDB 最实质的增量：**"锁感知"**。
+   它不只是看"事务是否活跃"，而是把 `OPTION_TABLE_LOCK` / `locked_tables_mode` /
+   `mdl_context.has_locks()` / `global_read_lock` / `backup_tables_lock` /
+   用户级锁 / locking service 锁**全部枚举一遍**——
+   理由很直接：持锁的查询不快点放掉，后面所有同组查询都得等。 */
+
+```c
+/*
+  Check if both the high and low priority queues are empty.
+
+  NOTE: we also consider the low priority queue empty in case it has events, but
+  they cannot be processed due to the too_many_busy_threads() limit.
+*/
+static bool queues_are_empty(const thread_group_t &tg) noexcept {
+  return (tg.high_prio_queue.is_empty() &&
+          (tg.queue.is_empty() || too_many_busy_threads(tg)));
+}
+```
+
+```c
+/* Dequeue element from a workqueue */
+
+static connection_t *queue_get(thread_group_t *thread_group) noexcept {
+  DBUG_ENTER("queue_get");
+  thread_group->queue_event_count++;
+  connection_t *c;
+
+  if ((c = thread_group->high_prio_queue.front())) {
+    thread_group->high_prio_queue.remove(c);
+  }
+  /*
+    Don't pick events from the low priority queue if there are too many
+    active + waiting threads.
+  */
+  else if (!too_many_busy_threads(*thread_group) &&
+           (c = thread_group->queue.front())) {
+    thread_group->queue.remove(c);
+  }
+  DBUG_RETURN(c);
+}
+```
+
+admin 连接插队（**防止线程池耗尽时连不上**）：
+
+```c
+static void queue_put(thread_group_t *thread_group, connection_t *connection) {
+  DBUG_ENTER("queue_put");
+
+  mysql_mutex_lock(&thread_group->mutex);
+  connection->tickets = connection->thd->variables.threadpool_high_prio_tickets;
+  // put new admin connection into high prio queue instead of normal
+  // to be able to login when threadpool is exhausted
+  if (connection->thd->is_admin_connection()) {
+    thread_group->high_prio_queue.push_back(connection);
+  } else {
+    thread_group->queue.push_back(connection);
+  }
+  if (thread_group->active_thread_count == 0)
+    wake_or_create_thread(thread_group, connection->thd->is_admin_connection());
+
+  mysql_mutex_unlock(&thread_group->mutex);
+
+  DBUG_VOID_RETURN;
+}
+```
+
+`wait_begin` 立即建线程（不等 stall 检测）——Percona 用宏包起来，可编译期关掉：
+
+```c
+/** Define if wait_begin() should create threads if necessary without waiting
+for stall detection to kick in */
+#define THREADPOOL_CREATE_THREADS_ON_WAIT
+```
+
+```c
+#ifdef THREADPOOL_CREATE_THREADS_ON_WAIT
+  if ((thread_group->active_thread_count == 0) &&
+      (!queues_are_empty(*thread_group) || !thread_group->listener)) {
+    /*
+      Group might stall while this thread waits, thus wake
+      or create a worker to prevent stall.
+    */
+    wake_or_create_thread(thread_group);
+  }
+#endif
+```
+
+/* 【注】★ Percona 独有的三个"运维向"设计：admin 连接永不饿死、
+   wait_begin 主动建线程（不等 timer）、以及高低优先双队列的显式闸门。
+   MariaDB 的对应机制是 `threadpool_prio_kickup_timer`（按时间把低优先提到高优先）。 */
 
 ## 核心实现
 
@@ -662,7 +1151,7 @@ static int change_group(TP_connection_generic *c, thread_group_t *old_group,
 }
 ```
 
-**这是 MariaDB 的"负载均衡"雏形**：只在 `thread_pool_size` 运行时改变时触发迁移，不做基于负载的主动均衡。对比 TXSQL 的主动负载均衡（见第 8 章）。
+**这是 MariaDB 的"负载均衡"雏形**：只在 `thread_pool_size` 运行时改变时触发迁移，不做基于负载的主动均衡。对比该分支的主动负载均衡（见第 8 章）。
 
 ### 2.10 唤醒与节流
 
@@ -1225,6 +1714,350 @@ static int io_poll_wait(int pollfd, native_event *native_events, int maxevents,
 ---
 
 <a id="c5"></a>
+### `get_event`
+
+**MariaDB**（`threadpool_generic.cc:1169-1229`，节选）：
+
+```c
+TP_connection_generic *get_event(worker_thread_t *current_thread,
+  thread_group_t *thread_group,  struct timespec *abstime)
+{
+  DBUG_ENTER("get_event");
+  TP_connection_generic *connection = NULL;
+
+  mysql_mutex_lock(&thread_group->mutex);
+  DBUG_ASSERT(thread_group->active_thread_count >= 0);
+
+  for(;;)
+  {
+    int err=0;
+    bool oversubscribed = too_many_threads(thread_group);
+    if (thread_group->shutdown)
+     break;
+
+    /* Check if queue is not empty */
+    if (!oversubscribed)
+    {
+      connection = queue_get(thread_group, operation_origin::WORKER);
+      if(connection)
+      {
+        break;
+      }
+    }
+
+    /* If there is  currently no listener in the group, become one. */
+    if(!thread_group->listener)
+    {
+      thread_group->listener= current_thread;
+      thread_group->active_thread_count--;
+      mysql_mutex_unlock(&thread_group->mutex);
+
+      connection = listener(current_thread, thread_group);
+
+      mysql_mutex_lock(&thread_group->mutex);
+      thread_group->active_thread_count++;
+      /* There is no listener anymore, it just returned. */
+      thread_group->listener= NULL;
+      break;
+    }
+
+    /*
+      Last thing we try before going to sleep is to
+      non-blocking event poll, i.e with timeout = 0.
+      If this returns events, pick one
+    */
+    if (!oversubscribed && !threadpool_dedicated_listener)
+    {
+      native_event ev[MAX_EVENTS];
+      int cnt = io_poll_wait(thread_group->pollfd, ev, MAX_EVENTS, 0);
+      TP_INCREMENT_GROUP_COUNTER(thread_group, polls[(int)operation_origin::WORKER]);
+      if (cnt > 0)
+      {
+        queue_put(thread_group, ev, cnt);
+        connection= queue_get(thread_group,operation_origin::WORKER);
+        break;
+      }
+    }
+```
+
+**Percona**（`threadpool_unix.cc:1030-1101`，同一位置）：
+
+```c
+    /*
+      Last thing we try before going to sleep is to
+      pick a single event via epoll, without waiting (timeout 0)
+    */
+    if (!oversubscribed) {
+      native_event nev;
+      if (io_poll_wait(thread_group->pollfd, &nev, 1, 0) == 1) {
+        thread_group->io_event_count++;
+        connection = (connection_t *)native_event_get_userdata(&nev);
+
+        /*
+          Since we are going to perform an out-of-order event processing for the
+          connection, first check whether it is eligible for high priority
+          processing. We can get here even if there are queued events, so it
+          must either have a high priority ticket, or there must be not too many
+          busy threads (as if it was coming from a low priority queue).
+        */
+        if (connection_is_high_prio(*connection))
+          connection->tickets--;
+        else if (too_many_busy_threads(*thread_group)) {
+          /*
+            Not eligible for high priority processing. Restore tickets and put
+            it into the low priority queue.
+          */
+
+          connection->tickets =
+              connection->thd->variables.threadpool_high_prio_tickets;
+          thread_group->queue.push_back(connection);
+          connection = nullptr;
+        }
+
+        if (connection) {
+          thread_group->queue_event_count++;
+          break;
+        }
+      }
+    }
+```
+
+/* 【注】★ 最实质的差别：MariaDB 一次 `io_poll_wait(..., MAX_EVENTS, 0)` **批量取 + 批量入队**；
+   Percona 只取 **1 个**（`&nev, 1, 0`）并**当场做优先级判定**——不合格就退回低优先队列。
+   Percona 称此为 "out-of-order event processing"（插队处理），
+   注释里明确列出了"插队"必须满足的两个条件之一（有票 / 不太忙）。 */
+
+### `wait_begin`
+
+**MariaDB**（`:1283-1304`）：
+
+```c
+void wait_begin(thread_group_t *thread_group)
+{
+  DBUG_ENTER("wait_begin");
+  mysql_mutex_lock(&thread_group->mutex);
+  thread_group->active_thread_count--;
+
+  DBUG_ASSERT(thread_group->active_thread_count >=0);
+  DBUG_ASSERT(thread_group->connection_count > 0);
+
+  if ((thread_group->active_thread_count == 0) &&
+     (!is_queue_empty(thread_group) || !thread_group->listener))
+  {
+    /*
+      Group might stall while this thread waits, thus wake
+      or create a worker to prevent stall.
+    */
+    wake_or_create_thread(thread_group);
+  }
+
+  mysql_mutex_unlock(&thread_group->mutex);
+  DBUG_VOID_RETURN;
+}
+```
+
+**Percona**（`:1145-1167`）：
+
+```c
+static void wait_begin(thread_group_t *thread_group) noexcept {
+  DBUG_ENTER("wait_begin");
+  mysql_mutex_lock(&thread_group->mutex);
+  thread_group->active_thread_count--;
+  thread_group->waiting_thread_count++;
+
+  assert(thread_group->active_thread_count >= 0);
+  assert(thread_group->connection_count > 0);
+
+#ifdef THREADPOOL_CREATE_THREADS_ON_WAIT
+  if ((thread_group->active_thread_count == 0) &&
+      (!queues_are_empty(*thread_group) || !thread_group->listener)) {
+    /*
+      Group might stall while this thread waits, thus wake
+      or create a worker to prevent stall.
+    */
+    wake_or_create_thread(thread_group);
+  }
+#endif
+
+  mysql_mutex_unlock(&thread_group->mutex);
+  DBUG_VOID_RETURN;
+}
+```
+
+/* 【注】① Percona 多维护 `waiting_thread_count`（供 `too_many_busy_threads`）；
+   ② 建线程分支被宏包裹可编译期关闭，MariaDB **无条件**执行。 */
+
+### `start_io`
+
+**MariaDB**（`:1498-1532`）——`fix_group` **惰性**迁移：
+
+```c
+int TP_connection_generic::start_io()
+{
+  /*
+    Usually, connection will stay in the same group for the entire
+    connection's life. However, we do allow group_count to
+    change at runtime, which means in rare cases when it changes is 
+    connection should need to migrate  to another group, this ensures
+    to ensure equal load between groups.
+
+    So we recalculate in which group the connection should be, based
+    on thread_id and current group count, and migrate if necessary.
+  */
+  if (fix_group)
+  {
+    fix_group = false;
+    thread_group_t *new_group= &all_groups[get_group_id(thd->thread_id)];
+
+    if (new_group != thread_group)
+    {
+      if (change_group(this, thread_group, new_group))
+        return -1;
+    }
+  }
+
+  /*
+    Bind to poll descriptor if not yet done.
+  */
+  if (!bound_to_poll_descriptor)
+  {
+    bound_to_poll_descriptor= true;
+    return io_poll_associate_fd(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
+  }
+
+  return io_poll_start_read(thread_group->pollfd, fd, this, OPTIONAL_IO_POLL_READ_PARAM);
+}
+```
+
+**Percona**（`:1390-1419`）——**每次无条件重算**：
+
+```c
+static int start_io(connection_t *connection) {
+  /* ...（同一段注释）... */
+  thread_group_t *const group =
+      &all_groups[connection->thd->thread_id() % group_count];
+
+  if (group != connection->thread_group) {
+    if (change_group(connection, connection->thread_group, group)) return -1;
+  }
+
+  /*
+    Bind to poll descriptor if not yet done.
+  */
+  Vio *vio = connection->thd->get_protocol_classic()->get_vio();
+  int fd = mysql_socket_getfd(vio->mysql_socket);
+  if (!connection->bound_to_poll_descriptor) {
+    connection->bound_to_poll_descriptor = true;
+    return io_poll_associate_fd(group->pollfd, fd, connection);
+  }
+
+  return io_poll_start_read(group->pollfd, fd, connection);
+}
+```
+
+/* 【注】★ 两份注释**几乎逐字相同**（这是"Percona 移植自 MariaDB"最硬的证据之一），
+   但实现不同：MariaDB 用 `fix_group` 标志只在 `group_count` 变化后才迁移；
+   Percona 每次 `start_io` 都算一遍 `thread_id() % group_count`。
+   另：Percona 的 fd 从 vio **现取**，MariaDB 缓存在 `fd` 字段。 */
+
+### `check_stall`
+
+**MariaDB**（`:612-686`）——多一段 **prio kickup** 迁移：
+
+```c
+void check_stall(thread_group_t *thread_group)
+{
+  mysql_mutex_lock(&thread_group->mutex);
+
+  /*
+   Bump priority for the low priority connections that spent too much
+   time in low prio queue.
+  */
+  TP_connection_generic *c;
+  for (;;)
+  {
+    c= thread_group->queues[TP_PRIORITY_LOW].front();
+    if (c && pool_timer.current_microtime - c->enqueue_time > 1000ULL * threadpool_prio_kickup_timer)
+    {
+      thread_group->queues[TP_PRIORITY_LOW].remove(c);
+      thread_group->queues[TP_PRIORITY_HIGH].push_back(c);
+    }
+    else
+      break;
+  }
+
+  /*
+    Check if listener is present. If not,  check whether any IO
+    events were dequeued since last time. If not, this means
+    listener is either in tight loop or thd_wait_begin()
+    was forgotten. Create a new worker(it will make itself listener).
+  */
+  if (!thread_group->listener && !thread_group->io_event_count)
+  {
+    wake_or_create_thread(thread_group, true);
+    mysql_mutex_unlock(&thread_group->mutex);
+    return;
+  }
+
+  /*  Reset io event count */
+  thread_group->io_event_count= 0;
+  ...
+  if (!is_queue_empty(thread_group) && !thread_group->queue_event_count)
+  {
+    thread_group->stalled= true;
+    TP_INCREMENT_GROUP_COUNTER(thread_group,stalls);
+    wake_or_create_thread(thread_group,true);
+  }
+
+  /* Reset queue event count */
+  thread_group->queue_event_count= 0;
+
+  mysql_mutex_unlock(&thread_group->mutex);
+}
+```
+
+**Percona**（`:546-603`）——**trylock，拿不到就走**：
+
+```c
+static void check_stall(thread_group_t *thread_group) {
+  if (mysql_mutex_trylock(&thread_group->mutex) != 0) {
+    /* Something happens. Don't disturb */
+    return;
+  }
+
+  /*
+    Check if listener is present. If not,  check whether any IO
+    events were dequeued since last time. If not, this means
+    listener is either in tight loop or thd_wait_begin()
+    was forgotten. Create a new worker(it will make itself listener).
+  */
+  if (!thread_group->listener && !thread_group->io_event_count) {
+    wake_or_create_thread(thread_group);
+    mysql_mutex_unlock(&thread_group->mutex);
+    return;
+  }
+
+  /*  Reset io event count */
+  thread_group->io_event_count = 0;
+  ...
+  if (!thread_group->queue_event_count && !queues_are_empty(*thread_group)) {
+    thread_group->stalled = true;
+    wake_or_create_thread(thread_group);
+  }
+
+  /* Reset queue event count */
+  thread_group->queue_event_count = 0;
+
+  mysql_mutex_unlock(&thread_group->mutex);
+}
+```
+
+/* 【注】★ 四点差异：① 锁——MariaDB `lock`（会阻塞 timer 线程），
+   Percona `trylock` + `/* Something happens. Don't disturb */`；
+   ② MariaDB 有 prio kickup 迁移段，Percona 无（Percona 用 tickets 准入代替）；
+   ③ MariaDB 计 `stalls` 计数器，Percona 无（也没有 I_S 统计表）；
+   ④ 判空用 `is_queue_empty` vs `queues_are_empty`（后者把"太忙"也算空）。 */
+
 ## 5. 核心机制三方对比
 
 ### 5.1 stall 检测：三种哲学
@@ -1291,7 +2124,7 @@ static int io_poll_wait(int pollfd, native_event *native_events, int maxevents,
 | **MariaDB 源码** | `too_many_threads()` = `active > 1 + oversub && !stalled`，作用于 **`get_event` 是否从队列取事件** |
 | **Percona 源码** | `too_many_busy_threads()` = `active + waiting > 1 + oversub`，作用于 **① `queue_get` 是否取低优队列 ② 普通队列节流** |
 | **内核月报 2016/02（Percona 口径）** | "活跃+等待线程数超过该值就不再创建新线程"，用于防死锁 |
-| **腾讯 TXSQL / dbkernel** | 沿用 Percona 口径 |
+| **某商业分支** | 沿用 Percona 口径 |
 
 **结论**：不是文档错误，是**两个分支语义确实不同**：
 
@@ -1303,6 +2136,114 @@ static int io_poll_wait(int pollfd, native_event *native_events, int maxevents,
 ---
 
 <a id="c7"></a>
+### 注册处（两家的 SQL 名都是 `thread_pool_oversubscribe`）
+
+**MariaDB**（`sql/sys_vars.cc:4574-4581`）：
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_oversubscribe(
+  "thread_pool_oversubscribe",
+  "How many additional active worker threads in a group are allowed",
+  GLOBAL_VAR(threadpool_oversubscribe), CMD_LINE(REQUIRED_ARG),
+  VALID_RANGE(1, 1000), DEFAULT(3), BLOCK_SIZE(1)
+);
+```
+
+**Percona**（`sql/sys_vars.cc:5440-5444`）：
+
+```c
+static Sys_var_uint Sys_threadpool_oversubscribe(
+    "thread_pool_oversubscribe",
+    "How many additional active worker threads in a group are allowed.",
+    GLOBAL_VAR(threadpool_oversubscribe), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(1, 1000), DEFAULT(3), BLOCK_SIZE(1));
+```
+
+/* 【注】★ 常见写法 `threadpool_oversubscribe`（无下划线）是 **C 变量名**，
+   SQL 名统一是 `thread_pool_oversubscribe`。默认 3，范围 1–1000，动态。
+   同理，不存在 `threadpool_idle_thread_timeout` 这个 SQL 名——真名是 `thread_pool_idle_timeout`。 */
+
+### 消费处：三处公式各不相同（这才是"语义辨析"的重点）
+
+**MariaDB**——只有一处用它做"活跃线程上限"（`:1136-1145`）：
+
+```c
+/*
+  Prevent too many threads executing at the same time,if the workload is
+  not CPU bound.
+*/
+
+static bool too_many_threads(thread_group_t *thread_group)
+{
+  return (thread_group->active_thread_count > 1+(int)threadpool_oversubscribe
+   && !thread_group->stalled);
+}
+```
+
+另一处用于**节流阈值**而非上限（`:923-937`）：
+
+```c
+static ulonglong microsecond_throttling_interval(thread_group_t *thread_group)
+{
+  int count= thread_group->thread_count;
+
+  if (count < 1+ (int)threadpool_oversubscribe)
+    return 0;
+
+  if (count < 8)
+    return 50*1000*THROTTLING_FACTOR;
+
+  if(count < 16)
+    return 100*1000*THROTTLING_FACTOR;
+
+  return 200*100*THROTTLING_FACTOR;
+}
+```
+
+**Percona**——语义被**拆成两个**（`:363-384`）：
+
+```c
+/*
+  Prevent too many active threads executing at the same time, if the workload is
+  not CPU bound.
+*/
+
+inline bool too_many_active_threads(
+    const thread_group_t &thread_group) noexcept {
+  return (thread_group.active_thread_count >=
+              1 + (int)threadpool_oversubscribe &&
+          !thread_group.stalled);
+}
+
+/*
+  Limit the number of 'busy' threads by 1 + thread_pool_oversubscribe. A thread
+  is busy if it is in either the active state or the waiting state (i.e. between
+  thd_wait_begin() / thd_wait_end() calls).
+*/
+
+inline bool too_many_busy_threads(const thread_group_t &thread_group) noexcept {
+  return (thread_group.active_thread_count + thread_group.waiting_thread_count >
+          1 + (int)threadpool_oversubscribe);
+}
+```
+
+### 三式对照
+
+| | 公式 | 是否含 waiting | stalled 豁免 | 边界 |
+|---|---|---|---|---|
+| MariaDB | `active > 1 + oversubscribe` | 否 | **有** | 严格 `>` |
+| Percona（active） | `active >= 1 + oversubscribe` | 否 | 有 | **改成 `>=`**（差 1） |
+| Percona（busy） | `active + waiting > 1 + oversubscribe` | **是** | **无** | 严格 `>` |
+
+/* 【注】★ 三处差别各对应一个真实设计意图：
+   ① Percona 改 `>=` 是**收紧**了 1 个线程；
+   ② 新增的 "busy" 判据把 `waiting_thread_count` 算进去——因为进入等待的线程
+   虽然不计 active，但它**马上还要回来**继续跑，不控制就会造成"回涌"；
+   ③ busy 判据**故意不加 stalled 豁免**——stall 时正是要严格限流的时候。
+   ★ 这也解释了为什么"Percona 有 `waiting_thread_count` 字段而 MariaDB 没有"。 */
+
 ## 6.5 stall 检测三家源码级辨析
 
 > stall（停滞）检测是线程池防止"一个长查询拖死整组"的兜底机制，但三家对"什么算 stall"的定义完全不同。本节像 6 章（oversubscribe）一样做源码级辨析。
@@ -1497,6 +2438,270 @@ MariaDB/Percona 的 `stall_limit` **既是判定阈值又是检查周期**（tic
 
 ---
 
+### ★ 函数名核实：MySQL 26.7 里**没有** `check_stall`
+
+`.tmp_tp/` 全目录 grep `check_stall` → **0 命中**。真实实现拆成两部分：
+
+- **标记 + 计数**：`mark_and_count_stalled_threads()`
+- **监控线程主循环**：`tp_stall_check_thread_main()`
+
+```cpp
+/**
+  Loops over all attached threads in a group and marks those that are
+  talled. Counts total number of stalled threads and the number
+  of threads which became stalled now, and stores this in tp_group_t.
+ */
+static inline void mark_and_count_stalled_threads(tp_group_t *my_tp_group,
+                                                  Time_pt now) {
+  DBUG_TRACE;
+  mysql_mutex_assert_owner(&my_tp_group->LOCK_group);
+  std::uint32_t threads_stalled = 0;
+  std::uint32_t stalled_queries_detected = 0;
+  auto stalled_threshold = now - get_stall_limit_us();
+  for (uint i = 0; i < my_tp_group->max_thread_ids_in_group; ++i) {
+    tp_thread_t *cur_thread = &(my_tp_group->group_threads[i]);
+
+    // Ignore threads not associated with a connection
+    if (cur_thread->client_low_level_cntx == nullptr ||
+        cur_thread->time_of_attach == BEGINNING_OF_EPOCH)
+      continue;
+    /*
+      This thread is currently processing a query.
+      If beyond stall limit, set thread as stalled.
+    */
+    ...
+    if (cur_thread->stalled) {
+      ++threads_stalled;
+      continue;
+    }
+
+    if (cur_thread->time_of_attach < stalled_threshold) {
+      cur_thread->stalled = true;
+      // We have detected a not-stalled -> stalled transition
+      DBUG_LOG("tp", "thread id " << cur_thread->numeric_id << " now stalled");
+      ++stalled_queries_detected;
+      ++threads_stalled;
+    }
+  }
+  // Update number of threads identified as stalled.
+  my_tp_group->stalled_threads = threads_stalled;
+
+  // Update statistics on stalled_queries_executed
+  my_tp_group->stats.stalled_queries_executed += stalled_queries_detected;
+}
+```
+
+/* 【注】★ 判据是 `time_of_attach < now - stall_limit`，即**"这个线程从接上查询到现在
+   有多久了"**——逐个线程打时间戳。这与 MariaDB/Percona 的"这一轮有没有 dequeued
+   事件"（`queue_event_count` 是否为 0）**是完全不同的度量**：
+   前者能识别"单个长查询"，后者只能识别"整个组停住了"。 */
+
+阈值与单位（`thread_pool.h:128-147`）：
+
+```cpp
+// Stall limit in centiseconds.
+inline constexpr auto DEF_STALL_LIMIT = 6;
+inline constexpr auto TP_MIN_STALL_LIMIT = 4;
+inline constexpr auto TP_MAX_STALL_LIMIT = 600;
+extern ulong thread_pool_stall_limit;
+
+/** Returns the value of the system variable thread_pool_stall_limit (which
+    is in centiseconds) converted to Musec (std::chrono::microseconds).
+    @note Technically this is a race, since we do not take the sys_var mutex
+    here but this is "established practice". */
+inline Musec get_stall_limit_us() {
+  return Musec(thread_pool_stall_limit * 10 * 1000);
+}
+
+// Priority kickup timer in milliseconds.
+inline constexpr auto DEF_PRIO_KICKUP_TIMER = 1000;
+```
+
+/* 【注】★ 单位是**厘秒**（centisecond）不是毫秒！默认 6 厘秒 = **60 ms**，
+   范围 [4, 600] 厘秒 = [40 ms, 6 s]。这是最容易被误读的地方
+   （MariaDB/Percona 的 `thread_pool_stall_limit` 是**毫秒**，默认 500）。
+   另：那句 "Technically this is a race ... established practice" 是上游自认的。 */
+
+### 监控线程：全局只有一个，10 ms / 1 ms 双档
+
+```cpp
+/**
+  Let stall check thread go to sleep for a while
+
+  @param         actions_taken    Action taken will affect sleep time
+*/
+static inline void sleep_stall_check(int actions_taken, uint *wakeup_reason) {
+  assert(stall_check_initialized);
+
+  uint sleep_nanosecs;
+  struct timespec time_out;
+
+  if (actions_taken == 0) {
+    sleep_nanosecs = 10 * NANOSEC_PER_MILLI;
+    set_state(&tp_stall_check_thread, Thread_state::SC_SLEEPING_LONG);
+  } else {
+    sleep_nanosecs = 1 * NANOSEC_PER_MILLI;
+    set_state(&tp_stall_check_thread, Thread_state::SC_SLEEPING_SHORT);
+  }
+
+  set_timespec_nsec(&time_out, sleep_nanosecs);
+
+  mysql_mutex_lock(&tp_LOCK_stall_check);
+  *wakeup_reason = mysql_cond_timedwait(&tp_COND_stall_check,
+                                        &tp_LOCK_stall_check, &time_out);
+  mysql_mutex_unlock(&tp_LOCK_stall_check);
+  set_state(&tp_stall_check_thread, Thread_state::SC_CHECKING);
+}
+```
+
+/* 【注】★ **空闲 10 ms、有事做 1 ms**——自适应节拍。这解释了主循环里
+   `new_10ms = (time_since_completed_check >= Misec(10))` 的 10 ms 粒度从哪来。 */
+
+主循环（节选，`thread_pool.cc:2845-3041`）：
+
+```cpp
+    /*
+    We have one stall check thread for all thread groups, we loop over
+    all thread groups once per time we're waken up. Including the admin thread
+    group.
+  */
+    for (uint i = 0; (i < tp_groups) && (!is_tp_shutdown()); i++) {
+      tp_group_t *cur_group = &(tp_group_list[i]);
+      ...
+      mysql_mutex_lock(&cur_group->LOCK_group);
+      mark_and_count_stalled_threads(cur_group, stall_check_timpt);
+      auto change_active_threads = update_max_active_threads(cur_group);
+      ...
+      bool wake_thread = false;
+      if ((cur_thread != nullptr) &&
+          (cur_thread->client_low_level_cntx != nullptr) &&
+          cur_thread->stalled) {
+        /*
+          Deassign the waiting thread since the thread is now stalled
+          and wake up a thread to ensure that someone takes up the role
+          of being the waiting thread.
+        */
+        cur_group->waiting_thread = nullptr;
+        wake_thread = true;
+      }
+
+      check_trans_queue_for_prio_kickups(cur_group, new_10ms,
+                                         stall_check_timpt);
+      if (change_active_threads > 0 || (cur_group->threads_for_consumer == 0 &&
+                                        cur_group->threads_for_reserve == 0 &&
+                                        is_query_ready_to_process(cur_group))) {
+        /*
+          With the change in max_active_threads it might be credit available
+          to start up new jobs and we might be missing threads to execute
+          them, so wake a thread and start one up if necessary.
+
+          It's necessary to be conservative here about when to start a new
+          thread. If we start a new thread to often, or even wake a thread
+          up too often, we quickly lose CPU cache benefits, an earlier
+          variant of this condition lost 15% in performance simply by
+          waking threads up to frivolously.
+        */
+        wake_thread = true;
+      } else if (is_credit_available(cur_group) &&
+                 cur_group->waiting_thread == nullptr &&
+                 thread_pool_algorithm == HIGH_CONCURRENCY_ALGORITHM) {
+        ...
+      }
+      if (wake_thread) {
+        /* Update statistics on number of wake ups from stall checker */
+        cur_group->stats.wake_thread_stall_checker++;
+        tp_wake_thread(cur_group, WAKE_OR_CREATE_ONE);
+        actions_taken++;
+      }
+      terminate_expired_connections(cur_group, stall_check_timpt);
+      ...
+      mysql_mutex_unlock(&cur_group->LOCK_group);
+    }  // for all thread groups
+    ...
+    sleep_stall_check(actions_taken, &wakeup_reason);
+```
+
+/* 【注】★ 那条注释值得记住：**"过早/过频繁地唤醒线程会丢掉 CPU cache 收益，
+   早期版本的这一条件因唤醒太随意直接损失了 15% 性能"**。
+   这是"唤醒成本"在 26.7 里的量化经验值。 */
+
+### stall 之后的处置：**抬额度，不是建线程**
+
+```cpp
+/**
+  Recalulates the number of max_active threads from
+  tp_group_t::stalled_threads and tp_group_t::threads_user_request.
+ */
+static inline int update_max_active_threads(tp_group_t *my_tp_group) {
+  DBUG_TRACE;
+  mysql_mutex_assert_owner(&my_tp_group->LOCK_group);
+  auto old_max_active_threads = my_tp_group->max_active_threads;
+  auto threads_user_request = my_tp_group->threads_user_request;
+
+  /*
+    Allow user defined number of threads per group + allow stalled
+    threads to also continue without being counted in group.
+  */
+  auto new_max_active_threads =
+      threads_user_request + my_tp_group->stalled_threads;
+  my_tp_group->max_active_threads = new_max_active_threads;
+  ...
+  return (new_max_active_threads - old_max_active_threads);
+}
+
+/**
+  Clears the time_of_attch and stalled tp_thread_t member variables.
+  If the thread was stalled, stalled_threads and max_active_threads
+  are decremented.
+*/
+static inline void init_process_count_time_unit(tp_group_t *my_tp_group,
+                                                tp_thread_t *my_thread_data) {
+  mysql_mutex_assert_owner(&my_tp_group->LOCK_group);
+  if (my_thread_data->stalled) {
+    --my_tp_group->stalled_threads;
+    --my_tp_group->max_active_threads;
+    my_thread_data->stalled = false;
+  }
+  my_thread_data->time_of_attach = BEGINNING_OF_EPOCH;
+}
+```
+
+/* 【注】★ 这是三家**哲学差异最集中**的一处：
+   MariaDB / Percona 检测到 stall 就 `wake_or_create_thread()`（**加线程**）；
+   MySQL 26.7 是 `max_active_threads = threads_user_request + stalled_threads`
+   （**把 stalled 的线程"移出计费"**，从而腾出额度让别人上）。
+   前者增加真实线程数，后者只调整准入额度。 */
+
+### 判空函数：命名反直觉
+
+```cpp
+/**
+  Support method to check if query of any priority is available
+  @retval                   true if query available in queue
+  */
+static inline bool is_query_available(tp_group_t *my_tp_group) {
+  return !my_tp_group->queued_queries.is_empty() ||
+         !my_tp_group->queued_trans.is_empty();
+}
+
+/** Returns a pointer to the query(connection) queue which has
+    the next (highest priority) query(connection) */
+static inline Query_list *next_query_queue(tp_group_t *my_tp_group) {
+  if (!my_tp_group->queued_queries.is_empty())
+    return &my_tp_group->queued_queries;
+  return &my_tp_group->queued_trans;
+}
+
+/** Support method to check if high prio query is available */
+static inline bool is_high_prio_query_available(tp_group_t *my_tp_group) {
+  return !my_tp_group->queued_queries.is_empty();
+}
+```
+
+/* 【注】★ **`queued_queries` 是高优先队列，`queued_trans` 是低优先队列**——
+   命名上看不出来，但 `next_query_queue()` 先取 `queued_queries`，
+   且 `is_high_prio_query_available()` 只查 `queued_queries`。 */
+
 ## 6.6 防饿死三家源码级辨析
 
 > 低优先级的查询怎么避免永远排不上？三家给出了三种本质不同的答案。6.5 节已顺带提到踢升位置，本节展开全部源码。
@@ -1641,6 +2846,162 @@ admin 连接 → 无条件高优（queue_put 里特判，"to be able to login wh
 
 ---
 
+### 准入：三个条件之一即进高优先队列
+
+```cpp
+/**
+  Support method to store query in prio queue
+*/
+static inline void queue_query(tp_group_t *my_tp_group,
+                               tp_client_low_level_t *client_cntx) {
+  DBUG_TRACE;
+  assert(client_cntx);
+
+  DBUG_PRINT("tp", ("Queueing query from connection id %lu",
+                    client_cntx->connection_id));
+  if (thd_is_transaction_active(client_cntx->thd) ||
+      thread_pool_prio_kickup_timer == 0 ||
+      is_high_priority_connection(client_cntx->thd)) {
+    my_tp_group->queued_queries.push_back(client_cntx);
+  } else {
+    my_tp_group->queued_trans.push_back(client_cntx);
+  }
+  client_cntx->is_queued = true;
+  client_cntx->conn_state = Connection_state::QUEUED;
+}
+```
+
+```cpp
+/**
+  Support method to check if the connection is set to high priority
+*/
+bool is_high_priority_connection(THD *thd) {
+  return (THDVAR(thd, high_priority_connection) != 0);
+}
+```
+
+/* 【注】★ 准入三条件：① **事务活跃**（`thd_is_transaction_active`）；
+   ② `thread_pool_prio_kickup_timer == 0`（**设为 0 等于关闭低优先队列**，
+   所有查询都直接走高优先）；③ 会话级 `thread_pool_high_priority_connection=1`。 */
+
+### 救济式 kick：每 10 ms 最多救 1 个
+
+```cpp
+/**
+  Check if any query needs to have its priority increased
+
+  @param my_tp_group        Thread group data
+  @param new_10ms           Is it a new 10ms interval
+*/
+static void check_trans_queue_for_prio_kickups(tp_group_t *my_tp_group,
+                                               bool new_10ms,
+                                               Time_pt time_of_check) {
+  tp_client_low_level_t *client_cntx;
+
+  client_cntx = my_tp_group->queued_trans.front();
+  /*
+    At most we will move one transaction per 10ms interval. We will only
+    move when a transaction has waited longer than the set maximum wait
+    time. Setting this time to zero effectively means we're no queueing
+    transactions at all.
+  */
+  if (client_cntx && new_10ms &&
+      (time_of_check -
+           client_cntx->time_of_event_arrival.load(std::memory_order_relaxed) >
+       Misec(thread_pool_prio_kickup_timer))) {
+    assert(client_cntx->is_queued);
+    my_tp_group->queued_trans.remove(client_cntx);
+    my_tp_group->queued_queries.push_back(client_cntx);
+    /* Update statistics on prio kickups */
+    my_tp_group->stats.prio_kickups++;
+  }
+}
+```
+
+/* 【注】★ **"每 10 ms 最多挪 1 个"**就是文档说的"速率限制"——严格的 ≤100 次/秒，
+   而且**只挪队头那一个**。对比：
+   MariaDB 的 `check_stall` 是 `for(;;)` **循环挪走所有超限的**（不限量）；
+   Percona 根本不做 kickup，改用 `connection_is_high_prio()` **准入 + 锁感知**。
+   所以"救济式 + 速率限制"确实是 MySQL 26.7 独有的组合。 */
+
+### credit 配额：`is_credit_available` 的三分支
+
+```cpp
+/**
+  Support method to check if credit is available
+
+  @retval                   true if credit available, otherwise false
+*/
+static inline bool is_credit_available(tp_group_t *my_tp_group) {
+  DBUG_TRACE;
+  bool res;
+  std::uint32_t txnlim =
+      configured_max_transactions_limit_per_group(my_tp_group);
+  if (txnlim != 0)
+    res =
+        (my_tp_group->trxn_threads <= txnlim || is_mtl_suspended(my_tp_group));
+  else if (thread_pool_max_active_query_threads)
+    res = (my_tp_group->threads_active < thread_pool_max_active_query_threads);
+  else
+    res = (my_tp_group->threads_active <= my_tp_group->max_active_threads);
+
+  DBUG_LOG("tp_query_ready", X_(res));
+  return res;
+}
+```
+
+```cpp
+/**
+  Support method to check if there is any query available and there is
+  credit available to execute it.
+*/
+static inline bool is_query_ready_to_process(tp_group_t *my_tp_group) {
+  ...
+  tp_client_low_level_t *next = next_queued_query(my_tp_group);
+  if (next == nullptr) {
+    DBUG_LOG("tp_query_ready", "No queued query");
+    return false;
+  }
+
+  if (is_credit_available(my_tp_group)) {
+    DBUG_PRINT("tp", ("Credit is avalable"));
+    return true;
+  }
+  DBUG_PRINT("tp_query_ready", ("Credit is NOT avalable"));
+  next->conn_state = Connection_state::WAITING_FOR_CREDIT;
+  return false;
+}
+```
+
+/* 【注】★ 三档优先级：① 配了 MTL（max transactions limit）就看 MTL；
+   ② 否则看 `thread_pool_max_active_query_threads`；③ 否则看 `max_active_threads`。
+   拿不到 credit 的查询不是"排队"，而是被标记成 **`WAITING_FOR_CREDIT`**
+   ——这个状态名本身就说明 credit 是这里的准入货币。 */
+
+出队（高优先先出）：
+
+```cpp
+/**
+  Pops highest priority query(connection) from its queue,
+  and returns it.
+*/
+static inline tp_client_low_level_t *pop_highest_priority_query(
+    tp_group_t *my_tp_group) {
+  DBUG_TRACE;
+
+  auto next_queue = next_query_queue(my_tp_group);
+  tp_client_low_level_t *client_cntx = next_queue->front();
+
+  if (client_cntx != nullptr) {
+    next_queue->remove(client_cntx);
+    assert(client_cntx->is_queued);
+    client_cntx->is_queued = false;
+  }
+
+  return client_cntx;
+}
+```
+
 ## 7. 死锁：经典案例与三家对策
 
 ### 7.1 内核月报给出的经典死锁场景
@@ -1666,7 +3027,7 @@ admin 连接 → 无条件高优（queue_put 里特判，"to be able to login wh
 ---
 
 <a id="c8"></a>
-## 8. 行业演进：AliSQL 与 TXSQL
+## 8. 行业演进：AliSQL 与商业分支
 
 国内云厂商在 Percona/MariaDB 基础上做了大量工程优化，这些是开源三家**没有**的。
 
@@ -1687,7 +3048,7 @@ admin 连接 → 无条件高优（queue_put 里特判，"to be able to login wh
   3. 增加 `information_schema.THREAD_GROUP_STATUS` 诊断表
   4. **本地登录用户走老的 one_thread_per_connection**，解决调度异常时无法连接
 
-### 8.2 腾讯云 TXSQL
+### 8.2 某商业分支
 
 **核心方案与 Percona 完全一致**，额外三项优化：
 
@@ -1699,7 +3060,7 @@ admin 连接 → 无条件高优（queue_put 里特判，"to be able to login wh
 - Per_thread → Thread_pool：**`do_command` 之后**（请求处理完，尚未接下一个请求之前）
 - Thread_pool → Per_thread：**`threadpool_process_request` 之后、`start_io` 之前**（需先从 epoll 摘除、清除组信息，再创建 `handle_connection` 线程）
 
-> 原生 MySQL 的 `thread_handling` 是只读参数，不允许在线修改。TXSQL 在初始化阶段就初始化**所有**连接管理方法以支持动态切换。
+> 原生 MySQL 的 `thread_handling` 是只读参数，不允许在线修改。该分支在初始化阶段就初始化**所有**连接管理方法以支持动态切换。
 
 性能影响：`pool → per_thread` 无堆积；`per_thread → pool` 在 QPS 极高时可能有请求累积（线程池之前处于休眠）。解法：适当增大 oversubscribe + 调小 stall_limit，或短暂降流量。
 
@@ -1737,7 +3098,7 @@ admin 连接 → 无条件高优（queue_put 里特判，"to be able to login wh
 | Percona / MariaDB（原生） | `Threadpool_threads`、`Threadpool_idle_threads` | 2 |
 | Percona 9.7（增强） | + `requests_waiting_in_queue` / `hp_queue` / `starved_in_queue` / `average_*_wait_us` | 6 |
 | AliSQL | `active/big/dml/idle/qry/total/trx/wait_threads` | 8 |
-| TXSQL | `show threadpool status`（groupid、havelistener、active_thread_count、waiting_thread_count、queue_size、high_prio_queue_size、create_thread_num、wake_thread_num、oversubscribed_num、check_stall_nolistener、check_stall_stall、max_req_latency_us、events_consumed、average_wait_usecs_in_queue、connections_moved_in/out…） | **25** |
+| 某商业分支 | `show threadpool status`（groupid、havelistener、active_thread_count、waiting_thread_count、queue_size、high_prio_queue_size、create_thread_num、wake_thread_num、oversubscribed_num、check_stall_nolistener、check_stall_stall、max_req_latency_us、events_consumed、average_wait_usecs_in_queue、connections_moved_in/out…） | **25** |
 | **MySQL 26.7** | 4 张 PFS 表（含单连接/单线程粒度） | **最细** |
 
 ---
@@ -1818,7 +3179,7 @@ typedef OVERLAPPED_ENTRY  native_event;    // Windows IOCP
 | 参数 | MySQL 26.7 | MariaDB 12.3 | Percona 8.0 |
 |---|---|---|---|
 | 主开关 | `thread_handling`(+插件) | `thread_handling` | `thread_handling` |
-| 动态开关 | ❌ | ❌ | ❌（TXSQL/AliSQL 支持） |
+| 动态开关 | ❌ | ❌ | ❌（商业分支支持） |
 | 组数 | `thread_pool_size`=**16**（`DEF_POOL_SIZE=16`，1-512） | =**8**（源码 `DEFAULT(8)`，**不是** CPU 数） | =**CPU 数**（`DEFAULT(my_getncpus())`） |
 | 每组/全局线程上限 | 4096/组 | `max_threads`=65536 (Win 1000) | `max_threads`=100000 |
 | oversubscribe | ❌（MTL 替代） | =3，语义 A | =3，语义 B |
@@ -1865,6 +3226,191 @@ typedef OVERLAPPED_ENTRY  native_event;    // Windows IOCP
 ---
 
 <a id="c10"></a>
+### MariaDB（`sql/sys_vars.cc:4529-4645`，9 个）
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_idle_thread_timeout(
+  "thread_pool_idle_timeout",
+  "Timeout in seconds for an idle thread in the thread pool. "
+  "Worker thread will be shut down after timeout",
+  GLOBAL_VAR(threadpool_idle_timeout), CMD_LINE(REQUIRED_ARG),
+  VALID_RANGE(1, UINT_MAX), DEFAULT(60), BLOCK_SIZE(1)
+);
+```
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_size(
+ "thread_pool_size",
+ "Number of thread groups in the pool. "
+ "This parameter is roughly equivalent to maximum number of concurrently "
+ "executing threads (threads in a waiting state do not count as executing)",
+  GLOBAL_VAR(threadpool_size), CMD_LINE(REQUIRED_ARG),
+  VALID_RANGE(1, MAX_THREAD_GROUPS), DEFAULT(8), BLOCK_SIZE(1),
+  NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_threadpool_size),
+  ON_UPDATE(fix_threadpool_size)
+);
+```
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_stall_limit(
+ "thread_pool_stall_limit",
+ "Maximum query execution time in milliseconds, "
+ "before an executing non-yielding thread is considered stalled. "
+ "If a worker thread is stalled, additional worker thread "
+ "may be created to handle remaining clients",
+  GLOBAL_VAR(threadpool_stall_limit), CMD_LINE(REQUIRED_ARG),
+  VALID_RANGE(1, UINT_MAX), DEFAULT(DEFAULT_THREADPOOL_STALL_LIMIT), BLOCK_SIZE(1),
+  NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0), 
+  ON_UPDATE(fix_threadpool_stall_limit)
+);
+```
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_max_threads(
+  "thread_pool_max_threads",
+  "Maximum allowed number of worker threads in the thread pool",
+   GLOBAL_VAR(threadpool_max_threads), CMD_LINE(REQUIRED_ARG),
+   VALID_RANGE(1, 65536), DEFAULT(65536), BLOCK_SIZE(1),
+   NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0), 
+   ON_UPDATE(fix_tp_max_threads)
+);
+```
+
+```c
+static Sys_var_on_access_global<Sys_var_uint,
+                                PRIV_SET_SYSTEM_GLOBAL_VAR_THREAD_POOL>
+Sys_threadpool_threadpool_prio_kickup_timer(
+ "thread_pool_prio_kickup_timer",
+ "The number of milliseconds before a dequeued low-priority statement is moved to the high-priority queue",
+  GLOBAL_VAR(threadpool_prio_kickup_timer), CMD_LINE(REQUIRED_ARG),
+  VALID_RANGE(0, UINT_MAX), DEFAULT(1000), BLOCK_SIZE(1)
+);
+```
+
+其余：`thread_pool_min_threads`（仅 `_WIN32`，默认 1）、`thread_pool_mode`（仅 `_WIN32`，只读）、`thread_pool_priority`（SESSION，`high/low/auto`，默认 `TP_PRIORITY_AUTO`）、`thread_pool_exact_stats`（默认 FALSE）、`thread_pool_dedicated_listener`（默认 FALSE）。
+
+### Percona（`sql/sys_vars.cc:5427-5496`，7 个）
+
+```c
+static Sys_var_uint Sys_threadpool_size(
+    "thread_pool_size",
+    "Number of thread groups in the pool. "
+    "This parameter is roughly equivalent to maximum number of concurrently "
+    "executing threads (threads in a waiting state do not count as executing).",
+    GLOBAL_VAR(threadpool_size), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(1, MAX_THREAD_GROUPS), DEFAULT(my_getncpus()), BLOCK_SIZE(1),
+    NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(nullptr),
+    ON_UPDATE(fix_threadpool_size));
+```
+
+```c
+static Sys_var_uint Sys_threadpool_stall_limit(
+    "thread_pool_stall_limit",
+    "Maximum query execution time in milliseconds,"
+    "before an executing non-yielding thread is considered stalled."
+    "If a worker thread is stalled, additional worker thread "
+    "may be created to handle remaining clients.",
+    GLOBAL_VAR(threadpool_stall_limit), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(10, UINT_MAX), DEFAULT(500), BLOCK_SIZE(1), NO_MUTEX_GUARD,
+    NOT_IN_BINLOG, ON_CHECK(nullptr), ON_UPDATE(fix_threadpool_stall_limit));
+```
+
+```c
+static Sys_var_uint Sys_threadpool_max_threads(
+    "thread_pool_max_threads",
+    "Maximum allowed number of worker threads in the thread pool",
+    GLOBAL_VAR(threadpool_max_threads), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(1, MAX_CONNECTIONS), DEFAULT(MAX_CONNECTIONS), BLOCK_SIZE(1),
+    NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(nullptr),
+    ON_UPDATE(fix_tp_max_threads));
+```
+
+```c
+static Sys_var_uint Sys_threadpool_high_prio_tickets(
+    "thread_pool_high_prio_tickets",
+    "Number of tickets to enter the high priority event queue for each "
+    "transaction.",
+    SESSION_VAR(threadpool_high_prio_tickets), CMD_LINE(REQUIRED_ARG),
+    VALID_RANGE(0, UINT_MAX), DEFAULT(UINT_MAX), BLOCK_SIZE(1));
+
+static Sys_var_enum Sys_threadpool_high_prio_mode(
+    "thread_pool_high_prio_mode",
+    "High priority queue mode: one of 'transactions', 'statements' or 'none'. "
+    ...（省略三模式长说明）...
+    SESSION_VAR(threadpool_high_prio_mode), CMD_LINE(REQUIRED_ARG),
+    threadpool_high_prio_mode_names, DEFAULT(TP_HIGH_PRIO_MODE_TRANSACTIONS));
+```
+
+### 默认值差异（最容易被忽略）
+
+| 变量 | MariaDB | Percona |
+|---|---|---|
+| `thread_pool_size` 默认 | **固定 8** | **`my_getncpus()`**（随核数） |
+| `thread_pool_stall_limit` 范围 | `1`–UINT_MAX | **`10`**–UINT_MAX（下限从 10 起） |
+| `thread_pool_max_threads` 默认 | **65536** | **`MAX_CONNECTIONS`** |
+| `MAX_THREAD_GROUPS` | **100000** | **1024** |
+| `thread_pool_prio_kickup_timer` | 有（默认 1000 ms） | **0 命中**（不存在） |
+
+/* 【注】★ `thread_pool_size` 默认从"8"变成"核数"是**行为差异最大**的一条：
+   MariaDB 在 32 核机器上默认仍是 8 组（需要手动调），Percona 直接跟核数走。
+   另：Percona 的 stall_limit 下限 10 ms 是硬限制，想设 5 ms 会被拒绝。 */
+
+### 状态变量
+
+**MariaDB**（`mysqld.cc:7877-7896` + 注册 `:8139-8142`）：
+
+```c
+#ifdef HAVE_POOL_OF_THREADS
+static int show_threadpool_idle_threads(THD *, SHOW_VAR *var, void *buff,
+                                        system_status_var *, enum_var_type)
+{
+  var->type= SHOW_INT;
+  var->value= buff;
+  *(int *)buff= tp_get_idle_thread_count(); 
+  return 0;
+}
+
+
+static int show_threadpool_threads(THD *, SHOW_VAR *var, void *buff,
+                                   system_status_var *, enum_var_type)
+{
+  var->type= SHOW_INT;
+  var->value= buff;
+  *(reinterpret_cast<int*>(buff))= tp_get_thread_count();
+  return 0;
+}
+#endif
+```
+
+```c
+#ifdef HAVE_POOL_OF_THREADS
+  {"Threadpool_idle_threads",  (char *) &show_threadpool_idle_threads, SHOW_SIMPLE_FUNC},
+  {"Threadpool_threads",       (char *) &show_threadpool_threads, SHOW_SIMPLE_FUNC},
+#endif
+```
+
+**Percona**（注册 `mysqld.cc:10616-10621`）：
+
+```c
+#ifdef HAVE_POOL_OF_THREADS
+    {"Threadpool_idle_threads", (char *)&show_threadpool_idle_threads,
+     SHOW_FUNC, SHOW_SCOPE_GLOBAL},
+    {"Threadpool_threads", (char *)&tp_stats.num_worker_threads, SHOW_INT,
+     SHOW_SCOPE_GLOBAL},
+#endif
+```
+
+/* 【注】差别很小但可查：MariaDB 两个都用函数；Percona 的 `Threadpool_threads`
+   **直接指向原子变量** `tp_stats.num_worker_threads`。 */
+
 ## 10. 性能数据
 
 ### MariaDB 官方 benchmark（5.5，无优先级队列，24 核 pitbull，Sysbench 0.4）
@@ -1901,7 +3447,7 @@ typedef OVERLAPPED_ENTRY  native_event;    // Windows IOCP
 
 （文中自述为内部实验室版本，公共云不可见）
 
-> 腾讯 TXSQL、Percona 官方手册都**没有**公开性能数据。
+> 该商业分支与 Percona 官方手册都**没有**公开性能数据。
 
 ---
 
@@ -2092,6 +3638,168 @@ threadpool_mode_names, DEFAULT(TP_MODE_WINDOWS)
 7. **I/O 多路复用差异**：MariaDB 按 OS 各取最优（Windows IOCP / Linux epoll / Solaris event ports / FreeBSD+macOS kevent），MySQL 只在 Linux 用 epoll、其余退化为 `poll()`
 
 ---
+
+★ **先纠正一个流传说法**：**不存在 `SHOW THREADPOOL GROUPS` 之类的命令**——两家 `sql_yacc.yy` 里 grep `THREADPOOL` 均 **0 命中**。MariaDB 的可观测入口是 **I_S 插件表**，Percona 只有两个 `SHOW STATUS` 计数器。
+
+### MariaDB 独有：四张 I_S 表（`sql/thread_pool_info.cc`）
+
+插件声明（`:300-364`，节选）：
+
+```c
+static struct st_mysql_information_schema plugin_descriptor =
+{ MYSQL_INFORMATION_SCHEMA_INTERFACE_VERSION };
+
+maria_declare_plugin(thread_pool_info)
+{
+  MYSQL_INFORMATION_SCHEMA_PLUGIN,
+  &plugin_descriptor,
+  "THREAD_POOL_GROUPS",
+  "Vladislav Vaintroub",
+  "Provides information about threadpool groups.",
+  PLUGIN_LICENSE_GPL,
+  groups_init,
+  0,
+  0x0100,
+  NULL,
+  NULL,
+  "1.0",
+  MariaDB_PLUGIN_MATURITY_STABLE
+},
+{
+  MYSQL_INFORMATION_SCHEMA_PLUGIN,
+  &plugin_descriptor,
+  "THREAD_POOL_STATS",
+  "Vladislav Vaintroub",
+  "Provides performance counter information for threadpool.",
+  PLUGIN_LICENSE_GPL,
+  stats_init,
+  ...
+},
+maria_declare_plugin_end;
+```
+
+`THREAD_POOL_GROUPS` 列与填充（`:28-85`）——**这就是排查线程组分片不均的直接手段**：
+
+```c
+static ST_FIELD_INFO groups_fields_info[] =
+{
+  Column("GROUP_ID",        SLong(6), NOT_NULL),
+  Column("CONNECTIONS",     SLong(6), NOT_NULL),
+  Column("THREADS",         SLong(6), NOT_NULL),
+  Column("ACTIVE_THREADS",  SLong(6), NOT_NULL),
+  Column("STANDBY_THREADS", SLong(6), NOT_NULL),
+  Column("QUEUE_LENGTH",    SLong(6), NOT_NULL),
+  Column("HAS_LISTENER",    STiny(1), NOT_NULL),
+  Column("IS_STALLED",      STiny(1), NOT_NULL),
+  CEnd()
+};
+
+static int groups_fill_table(THD* thd, TABLE_LIST* tables, COND*)
+{
+  if (!all_groups)
+    return 0;
+
+  TABLE* table = tables->table;
+  for (uint i = 0; i < threadpool_max_size && all_groups[i].pollfd != INVALID_HANDLE_VALUE; i++)
+  {
+    thread_group_t* group = &all_groups[i];
+    /* ID */
+    table->field[0]->store(i, true);
+    /* CONNECTION_COUNT */
+    table->field[1]->store(group->connection_count, true);
+    /* THREAD_COUNT */
+    table->field[2]->store(group->thread_count, true);
+    /* ACTIVE_THREAD_COUNT */
+    table->field[3]->store(group->active_thread_count, true);
+    /* STANDBY_THREAD_COUNT */
+    table->field[4]->store(group->waiting_threads.elements(), true);
+    /* QUEUE LENGTH */
+    uint queue_len = group->queues[TP_PRIORITY_LOW].elements()
+      + group->queues[TP_PRIORITY_HIGH].elements();
+    table->field[5]->store(queue_len, true);
+    /* HAS_LISTENER */
+    table->field[6]->store((longlong)(group->listener != 0), true);
+    /* IS_STALLED */
+    table->field[7]->store(group->stalled, true);
+
+    if (schema_table_store_record(thd, table))
+      return 1;
+  }
+  return 0;
+}
+```
+
+`THREAD_POOL_QUEUES`（`:88-159`）——**逐连接的排队时长**，定位"哪条连接在饿死"：
+
+```c
+static ST_FIELD_INFO queues_field_info[] =
+{
+  Column("GROUP_ID",                   SLong(6),      NOT_NULL),
+  Column("POSITION",                   SLong(6),      NOT_NULL),
+  Column("PRIORITY",                   SLong(1),      NOT_NULL),
+  Column("CONNECTION_ID",              ULonglong(19), NULLABLE),
+  Column("QUEUEING_TIME_MICROSECONDS", SLonglong(19), NOT_NULL),
+  CEnd()
+};
+```
+
+`THREAD_POOL_STATS`（`:161-234`）——对应前面 `thread_group_counters_t` 的 11 列，且**可 reset**：
+
+```c
+static ST_FIELD_INFO stats_fields_info[] =
+{
+  Column("GROUP_ID",                      SLong(6),      NOT_NULL),
+  Column("THREAD_CREATIONS",              SLonglong(19), NOT_NULL),
+  Column("THREAD_CREATIONS_DUE_TO_STALL", SLonglong(19), NOT_NULL),
+  Column("WAKES",                         SLonglong(19), NOT_NULL),
+  Column("WAKES_DUE_TO_STALL",            SLonglong(19), NOT_NULL),
+  Column("THROTTLES",                     SLonglong(19), NOT_NULL),
+  Column("STALLS",                        SLonglong(19), NOT_NULL),
+  Column("POLLS_BY_LISTENER",             SLonglong(19), NOT_NULL),
+  Column("POLLS_BY_WORKER",               SLonglong(19), NOT_NULL),
+  Column("DEQUEUES_BY_LISTENER",          SLonglong(19), NOT_NULL),
+  Column("DEQUEUES_BY_WORKER",            SLonglong(19), NOT_NULL),
+  CEnd()
+};
+```
+
+`THREAD_POOL_WAITS`（`:237-298`）——按等待原因分类：
+
+```c
+static ST_FIELD_INFO waits_fields_info[] =
+{
+  Column("REASON", Varchar(16),   NOT_NULL),
+  Column("COUNT",  SLonglong(19), NOT_NULL),
+  CEnd()
+};
+
+/* See thd_wait_type enum for explanation*/
+static const LEX_CSTRING wait_reasons[THD_WAIT_LAST] =
+{
+  {STRING_WITH_LEN("UNKNOWN")},
+  {STRING_WITH_LEN("SLEEP")},
+  {STRING_WITH_LEN("DISKIO")},
+  {STRING_WITH_LEN("ROW_LOCK")},
+  {STRING_WITH_LEN("GLOBAL_LOCK")},
+  {STRING_WITH_LEN("META_DATA_LOCK")},
+  {STRING_WITH_LEN("TABLE_LOCK")},
+  {STRING_WITH_LEN("USER_LOCK")},
+  {STRING_WITH_LEN("BINLOG")},
+  {STRING_WITH_LEN("GROUP_COMMIT")},
+  {STRING_WITH_LEN("SYNC")},
+  {STRING_WITH_LEN("NET")}
+};
+
+extern Atomic_counter<unsigned long long> tp_waits[THD_WAIT_LAST];
+```
+
+/* 【注】★ 这三张表合起来正好回答运维的三个问题：
+   `GROUPS` = 负载是否**分片不均**（有的组排队、有的组空闲）；
+   `QUEUES` = 哪条**具体连接**排了多久；
+   `WAITS` = 线程到底在**等什么**（ROW_LOCK / MDL / DISKIO …）。
+   ★ 而 Percona **一张都没有**（`THREAD_POOL_GROUPS` 等在 percona-server/sql 下 0 命中），
+   只有 `Threadpool_idle_threads` / `Threadpool_threads` 两个计数器。
+   这是两家"可观测性"差距的实质，不是"有没有命令"的问题。 */
 
 ## 参考来源
 

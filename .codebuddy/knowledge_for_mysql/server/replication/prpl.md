@@ -163,7 +163,7 @@ static void trx_commit_in_memory(trx_t *trx, const mtr_t *mtr, bool serialised) 
     trx_release_impl_and_expl_locks(trx, serialised);  // ★ 释放所有锁
     // 此时 trx 已经是 TRX_STATE_COMMITTED_IN_MEMORY
   }
-  
+
   // ... 后续清理：undo cleanup, log flush, trx_init 等
 }
 ```
@@ -448,7 +448,7 @@ T1 和 T2 修改不同行，互不知晓
 合法的从库回放方案:
   Worker-1: T1 → T3 → T5    ← 因果链保持 ✓
   Worker-2: T2 → T4          ← 因果链保持 ✓
-  
+
   T1 和 T2 同时执行 ← 无因果依赖，并发
   T3 和 T4 同时执行 ← 虽然同时执行，但各自满足因果顺序
 ```
@@ -1130,7 +1130,7 @@ void Writeset_trx_dependency_tracker::get_dependency(THD *thd,
                                                      int64 &sequence_number,
                                                      int64 &commit_parent) {
   std::vector<uint64> *writeset = write_set_ctx->get_write_set();
-  
+
   // Step 1: 检查是否可以使用 writeset
   bool can_use_writesets =
       // 非空事务，或有 missing keys 的，或空事务
@@ -1266,9 +1266,9 @@ WRITESET_SESSION  ｜ 再加 session 约束（绝对正确性优先）          
 ```cpp
 uint32 Gtid_log_event::write_post_header_to_memory(uchar *buffer) {
   uchar *ptr_buffer = buffer;
-  
+
   // ... gtid_flags, SID, GNO 的写入 ...
-  
+
   *ptr_buffer = LOGICAL_TIMESTAMP_TYPECODE;       // 标记为逻辑时间戳类型
   ptr_buffer += LOGICAL_TIMESTAMP_TYPECODE_LENGTH;
 
@@ -1353,7 +1353,7 @@ is_new_group =
 ```cpp
 if (!is_new_group) {
   longlong lwm_estimate = estimate_lwm_timestamp();  // 获取当前 LWM
-  
+
   if (!clock_leq(last_committed, lwm_estimate) &&
       rli->gaq->assigned_group_index != rli->gaq->entry) {
     // last_committed > LWM → 依赖的事务还没全部提交 → 必须等待！
@@ -1383,14 +1383,14 @@ bool Mts_submode_logical_clock::wait_for_last_committed_trx(
 
   mysql_mutex_lock(&rli->mts_gaq_LOCK);
   min_waited_timestamp.store(last_committed_arg);
-  
+
   // 条件等待：直到 LWM >= last_committed_arg
   thd->ENTER_COND(&rli->logical_clock_cond, ...);
   do {
     mysql_cond_wait(&rli->logical_clock_cond, &rli->mts_gaq_LOCK);
   } while (!clock_leq(last_committed_arg, estimate_lwm_timestamp()));
   thd->EXIT_COND(...);
-  
+
   return false;
 }
 ```
@@ -2030,34 +2030,34 @@ worker 持有的（继承自 `Relay_log_info` + 自身扩展）是**固定长度
   时间 ──────────────────────────────────────────────────────────────────►
 
   【Master 侧】
-  
+
   T1: [══════ Lock Interval ════════]  prepare  ─►  flush(seq=1)  ─►  sync  ─►  commit(m_max→1)
         获取锁     ↑ 记录lc=0              写入 binlog: GTID(seq=1, lc=0)
                  store_commit_parent(0)
-  
+
   T2:    [══════ Lock Interval ════════]  prepare  ─►  flush(seq=2)  ─►  sync  ─►  commit(m_max→2)
           获取锁 ↑ 记录lc=0                      写入 binlog: GTID(seq=2, lc=0)
                store_commit_parent(0)             ← lc=0，与 T1 不冲突！
                (T1尚未commit,m_max=0)
-  
+
   T3:                             [══ Lock Interval ══]  prepare  ─►  flush(seq=3)  ─►  sync  ─►  commit
                                     获取锁 ↑ 记录lc=2         写入 binlog: GTID(seq=3, lc=2)
                                          store_commit_parent(2) ← lc=2，依赖T2！
                                          (T1和T2均已commit,m_max=2)
 
   【Slave 侧（LOGICAL_CLOCK, 2 workers）】
-  
+
   Coordinator 读取 relay log:
-  
+
   ① GTID(seq=1, lc=0)
      → is_new_group=true（第一条）
      → 分配给 Worker-1
-  
+
   ② GTID(seq=2, lc=0)
      → lc=0, LWM 可能还是 0（Worker-1 尚未完成）
      → clock_leq(0, 0) = true → 无需等待！
      → 分配给 Worker-2  ← T1 和 T2 并行执行！
-  
+
   ③ GTID(seq=3, lc=2)
      → lc=2, LWM 当前是多少？
        如果 Worker-2 未完成 → LWM=0 → clock_leq(2, 0)=false → 必须等待 Worker-2
@@ -2208,7 +2208,7 @@ COMMIT_ORDER 判定：Trx3 的 lc=1，依赖 Trx1
 WRITESET 再检查：
   Trx1 的 writeset = {hash("PRIMARY½db1½3t1½21½1"), hash("j½db1½3t1½22½1")}
   Trx3 的 writeset = {hash("PRIMARY½db2½3s2½299½2"), hash("k½db2½3s2½299½2")}
-  
+
   → writeset 交集 = ∅ → last_parent = 0
   → commit_parent = min(0, 1) = 0 → Trx3 不再依赖 Trx1 → 恢复并行！ ✓
 ```
@@ -2564,7 +2564,7 @@ size_t Slave_committed_queue::find_lwm(Slave_job_group **arg_g, size_t start_ind
 
 ### MTS Crash Recovery 与静默丢数据缺陷
 
-> 本章基于 8.0.39 源码逐段剖析 MTS crash-recovery 的"位图 + 游标"机制，并收录一个 TXSQL 5.7 生产事故的缺陷分析（iWiki 4041668646，2026-09-17；**已上报上游 bugs.mysql.com 为 #121314，2026-09-18，状态 Open、S2**）：`clear_mts_recovery_groups()` 释放恢复位图时**未复位游标**，导致"新位图配旧游标"，applier 读错位把从未执行的事务整组**静默跳过**（不执行、不取 GTID、无任何告警）。本章同时给出该缺陷在 8.0.39 的现状核对结论。
+> 本章基于 8.0.39 源码逐段剖析 MTS crash-recovery 的"位图 + 游标"机制，并收录一个 5.7 分支生产事故的缺陷分析（2026-09-17；**已上报上游 bugs.mysql.com 为 #121314，2026-09-18，状态 Open、S2**）：`clear_mts_recovery_groups()` 释放恢复位图时**未复位游标**，导致"新位图配旧游标"，applier 读错位把从未执行的事务整组**静默跳过**（不执行、不取 GTID、无任何告警）。本章同时给出该缺陷在 8.0.39 的现状核对结论。
 
 #### 为什么需要 recovery：LWM 落后于 worker 实况
 
@@ -2914,7 +2914,7 @@ recovery 位图的每一位不是凭空算的，它来自**各 worker 自己持�
 两点结论：
 
 1. **8.0.39 的缺陷代码与 5.7 同构**（`clear_mts_recovery_groups` 同样不重置游标），**但事故同配置（GTID ON + AUTO_POSITION）下不可达**；在非 GTID 复制（或 GTID ON 但 `auto_position=0`）下，"恢复中途成功若干组后 abort → 再 START SLAVE"的配方依然能触发错位——这是 8.0 分支需要修的残留风险
-2. **疑点留给 TXSQL 确认**：事故实例 5.7.44-txsql 在 GTID ON + AUTO_POSITION=1 下仍计算了位图（复现日志有 `SKIP_bits`），而上游 5.7 的 `init_recovery()` 有上述旁路——说明 TXSQL 5.7.44 与该旁路有出入（删改或入口路径不同），需对照 TXSQL 源码核实
+2. **疑点留待该分支确认**：事故实例（5.7.44 分支）在 GTID ON + AUTO_POSITION=1 下仍计算了位图（复现日志有 `SKIP_bits`），而上游 5.7 的 `init_recovery()` 有上述旁路——说明该分支 5.7.44 与该旁路有出入（删改或入口路径不同），需对照其源码核实
 
 #### 现场特征：执行模式翻转
 
@@ -3203,7 +3203,7 @@ CREATE TABLE child (id INT PRIMARY KEY, parent_id INT,
 
 T1: DELETE FROM parent WHERE id=1;    -- 主库上 InnoDB 级联删除 child 表中 parent_id=1 的行
     writeset = {hash(parent, id=1)}   ← 只包含 parent，不包含 child！
-    
+
 T2: INSERT INTO child VALUES(100, 1);  -- 插入一个引用 parent.id=1 的记录
     writeset = {hash(child, id=100)}
     -- 如果 T2 在从库上与 T1 并行：

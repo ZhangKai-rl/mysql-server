@@ -4863,9 +4863,9 @@ erase(m_registry_dropped)
 
 多线程同时 cache miss 同一个对象时，`Shared_multi_map` 用 `set_missed()` 防"读穿透风暴"：第一个 miss 的线程标记 `missed` 并去读存储引擎，其他线程看到 `missed` 状态**等待**（而不是各自都去读盘），第一个完成后回填并唤醒。这是两级缓存体系里并发正确性的关键一环——否则"冷表第一次被 N 个连接同时打开"会变成 N 次重复的 DD 读 + N 份重复构建。
 
-#### `m_needs_reopen`：TABLE 的"需要重开"标记
+#### `m_invalid_dict`：TABLE 实例"不可复用"标记
 
-`TABLE::m_needs_reopen` 记录"这个 TABLE 实例与当前定义不一致，需要重新打开"——典型触发是 `FLUSH TABLES` / 其他连接 DDL 之后，本线程持有的 TABLE 被标记需重开。语义：**TABLE 实例不主动自我失效，靠标记 + 下次使用前检查**（与 `refresh_version` 的 SHARE 淘汰是同一体系的两种力度：SHARE 级淘汰 vs TABLE 级标记）。
+`TABLE::m_invalid_dict`（private，经 `invalidate_dict()` 置位、`has_invalid_dict()` 读取，后者返回 `!db_stat || m_invalid_dict`）记录"这个 TABLE 对象信息不一致、不能再复用"——典型触发是分区信息不一致、in-place ALTER 提交阶段之后的分区 InnoDB 表、REPAIR TABLE prepare 失败。只能由持有该 TABLE 的线程在持 `THD::LOCK_thd_data` 时置位。语义：**TABLE 实例不主动自我失效，靠标记 + 下次使用前检查**（与 `refresh_version` / `has_old_version()` 的 SHARE 淘汰是同一体系的两种力度：SHARE 级淘汰 vs TABLE 级标记；完整声明与锁约定见本篇 `m_invalid_dict / m_invalid_stats` 一节）。
 
 ### 4. ALTER TABLE：算法决策的完整判据
 

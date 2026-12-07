@@ -87,7 +87,7 @@
 | 存储 | Aurora Storage（6 副本 3AZ） | PolarFS/PolarStore | DBStore/DBFS（自研） |
 | 复制 | redo→存储层 | redo 物理复制 | redo→DBStore + RO 共享 log |
 | 代理 | RDS Proxy | Proxy | Magpie/Proxy（会话恢复） |
-| 内核 | MySQL 分叉 | MySQL 分叉 | TXSQL/NCDB（含 GSI 等扩展） |
+| 内核 | MySQL 分叉 | MySQL 分叉 | 自研内核（NCDB，含 GSI 等扩展） |
 
 ### 历史背景
 
@@ -304,7 +304,7 @@ HA_PLANNED_SWITCH_START 信号 → Proxy
 | `switch_slave_by_ha_scheduler.cgi` | 切换接口 | RO 踢除 |
 | `ALTER CYNOS TO PRIMARY/REPLICA` | 内核 | 角色 DDL（NCDB 扩展） |
 | core 文件 | `/data/coredump/back/` | `core_mysqld_<pid>`，用 base_phony 对应版本 mysqld 打开 |
-| err log | `/data1/mysql_root/log/<port>/NCDB_TXSQL.err` | 含 crash 前上下文 |
+| err log | `/data1/mysql_root/log/<port>/` 下的内核 err 文件 | 含 crash 前上下文 |
 | `cynos_version` | errlog 首行 | 定位内核版本（base_phony 被替换时用） |
 | HA 后旧节点日志 | `/data/cdb_log/` | HA 发生后被挪到这里 |
 

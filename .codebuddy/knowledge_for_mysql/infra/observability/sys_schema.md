@@ -1298,7 +1298,7 @@ BEGIN
 
     -- Check if we have the variable in the sys.sys_config table
     SET v_value = (SELECT value FROM sys.sys_config WHERE variable = in_variable_name);
-  
+
     -- Protection against the variable not existing in sys_config
     IF (v_value IS NULL) THEN
         SET v_value = in_default_value;
@@ -1509,7 +1509,7 @@ global_instrumentation                       ← 总开关，无依赖
 - **★ NULL 语义的严格区分**（注释说得很清楚）：
   - 输入 NULL → 返回 NULL（合法）
   - 输入是**未知 consumer 名** → 结果 NULL → **抛 `SIGNAL SQLSTATE 'HY000'` + errno 3047**（`ER_INVALID_ARGUMENT`）
-  
+
   即"只有输入 NULL 才允许返回 NULL"，其余 NULL 一律视为错误。这是防御式设计的好例子。
 
 ⇒ **实践意义**：当你"开了 instrument 却查不到数据"时，用这个函数逐个确认 consumer 链路上每一环：

@@ -28,7 +28,7 @@
   - [CHECK OPTION 的执行](#check-option-的执行)
   - [与派生表的关系](#与派生表的关系)
 - [可观测性](#可观测性)
-  - [`I_S.VIEWS`](#isviews)
+  - [`I_S.VIEWS`](#i_sviews)
   - [`SHOW CREATE VIEW`](#show-create-view)
   - [EXPLAIN：怎么看出合并还是物化](#explain怎么看出合并还是物化)
 - [Misc](#misc)

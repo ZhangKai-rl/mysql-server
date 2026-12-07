@@ -1936,18 +1936,46 @@ sql_statement:
 
 于是本条的 OK/EOF 包带该标志，客户端据此继续读下一个结果集。
 
-**清位**：每条语句开头 `reset_for_next_command()` 清 `SERVER_STATUS_CLEAR_SET`（含该位）；**出错时主动掐断**：
-
-```cpp
-  /* Abort multi-result sets */
-  thd->server_status &= ~SERVER_MORE_RESULTS_EXISTS;
-```
+**清位**：每条语句开头 `reset_for_next_command()` 清 `SERVER_STATUS_CLEAR_SET`（含该位）；出错时另有一处主动掐断，见下文「一条失败后」。
 
 > 顺带：`CALL` 复用同一个标志位（存储过程可能返回多个结果集），因此要求客户端有 `CLIENT_MULTI_RESULTS` 能力，否则报 `ER_SP_BADSELECT`。
 
+#### 执行是「停等流水」，不是「攒着最后一起发」
+
+`send_statement_status()` 的位置决定了这个模型——它在循环体**开头**，也就是"上一条语句的结尾状态包"在"下一条语句被解析"之前就发出去了：
+
+```cpp
+      while (!thd->killed && (parser_state.m_lip.found_semicolon != nullptr) &&
+             !thd->is_error()) {
+        ...
+        thd->update_slow_query_status();
+        thd->send_statement_status();     // 上一条的 OK/EOF，此时就 flush
+        ...
+        dispatch_sql_command(thd, &parser_state);   // 才开始下一条
+```
+
+OK 与 EOF 两条出口都带 `net_flush()`：`net_send_ok()` 里 `error = my_net_write(...); if (!error) error = net_flush(net);`（`sql/protocol_classic.cc:966`），`net_send_eof()` 同理（`protocol_classic.cc:1062`）。SELECT 的行则在执行过程中由 `Query_result_send::send_data()` 逐行写 net buffer，满即刷。
+
+⇒ 批次里第 3 条是 SELECT，客户端在第 1、2 条执行完就能开始收到它的结果，**不需要等第 4、5 条**。服务端也不会等客户端消费完才继续——它只是往 socket 写，写不动就阻塞在 `write`（背压），连接表现成"卡住"。
+
+反过来，客户端库有一条硬约束：上一个结果集没取干净时 `mysql->status != MYSQL_STATUS_READY`，`mysql_next_result()` 直接返回 `CR_COMMANDS_OUT_OF_SYNC`（`sql-common/client.cc:9368`）。所以能"边执行边拿"，前提是按序把每个结果集都取完。
+
 #### 两道闸：客户端能力位 + 服务端内部开关
 
-**闸一**——`CLIENT_MULTI_STATEMENTS`（旧名 `CLIENT_MULTI_QUERIES`）。不声明就只执行第一条（多余语句在同一次解析里报语法错误）。可运行时开关（`COM_SET_OPTION` 的 `MYSQL_OPTION_MULTI_STATEMENTS_ON/OFF`）。
+**闸一**——`CLIENT_MULTI_STATEMENTS`（`1UL << 16`，`include/mysql_com.h:492`；旧名 `CLIENT_MULTI_QUERIES`，`mysql_com.h:957` 是同一个位）。它落在握手响应包的 `client_flag` 里，是**纯客户端声明**，服务端只读不写。它是**连接级**的：一旦握手带上，整个连接生命周期有效，不会被某条语句"用掉"，批里夹 SELECT 也不影响它。
+
+客户端库把这个位包装成各自的名字，配的就是这一个能力位：
+
+| 客户端 | 参数 |
+|---|---|
+| go-sql-driver/mysql | DSN `multiStatements=true` |
+| Connector/J | JDBC URL `allowMultiQueries=true` |
+| node mysql2 | `multipleStatements: true` |
+| libmysql / mysql CLI | 直接置 `CLIENT_MULTI_STATEMENTS \| CLIENT_MULTI_RESULTS` |
+
+不声明会怎样：`sql_statement` 归约进 else 分支、`found_semicolon = NULL`，`lip->next_state` 也不被强改成 `MY_LEX_END`，解析器就继续扫到 `';' opt_end_of_input` 之后的第二个 token，`opt_end_of_input` 匹配失败 → `ER_PARSE_ERROR`。注意这是**解析期**失败，`mysql_execute_command()` 一次都没进，所以**第一条也不会执行**，不是"执行第一条、丢掉后面"。
+
+可运行时开关（`COM_SET_OPTION` 的 `MYSQL_OPTION_MULTI_STATEMENTS_ON/OFF`，`sql/sql_parse.cc:2411`→`add_client_capability/remove_client_capability`）。
 
 **闸二**——`Lex_input_stream::multi_statements`，默认 true，但在**所有"内部/预编译"解析路径被显式关掉**：
 
@@ -1959,9 +1987,39 @@ sql_statement:
 
 ⇒ **预处理语句与存储程序内部的文本永远不会被拆成多语句。**
 
-#### 一条失败后，后续不再执行
+#### 一条失败后，后续不再执行；且整批没有原子性
 
-循环条件直接给出答案：`!thd->is_error()` 为假即退出；同时发错误包前会清掉 `SERVER_MORE_RESULTS_EXISTS`，客户端不会再等。`thd->killed` 同理。
+循环条件直接给出答案：`!thd->is_error()` 为假即退出。第 k 条出错后，第 k+1 条**连解析都不会发生**。`thd->killed`（KILL、客户端断开）同样终止批次。
+
+**为什么客户端不会傻等下一个结果集**：`ERR_Packet` 的载荷里根本没有 `status_flags` 字段（`protocol_classic.cc:1122`，只有 `0xFF` + errno + `#SQLSTATE` + message），这是协议的历史设计缺陷。于是两端都硬编码清位：
+
+```cpp
+bool net_send_error(THD *thd, uint sql_errno, const char *err) {
+  ...
+  /* Abort multi-result sets */
+  thd->server_status &= ~SERVER_MORE_RESULTS_EXISTS;   // protocol_classic.cc:632
+```
+
+```cpp
+    /*
+      Cover a protocol design error: error packet does not
+      contain the server status. Therefore, the client has no way
+      to find out whether there are more result sets of
+      a multiple-result-set statement pending. Luckily, in 5.0 an
+      error always aborts execution of a statement, wherever it is
+      a multi-statement or a stored procedure, so it should be
+      safe to unconditionally turn off the flag here.
+    */
+    mysql->server_status &= ~SERVER_MORE_RESULTS_EXISTS;  // sql-common/client.cc:1254
+```
+
+错误在哪一层浮现：第 1 条就错 → `mysql_real_query()` 直接返回非 0；第 k 条错 → 由第 k-1 次之后的 `mysql_next_result()` 返回 >0（`packet_error`），无更多结果时返回 -1。
+
+**语义上最要紧的**：批次**不是事务**。默认 `autocommit=1`，前 k-1 条已经各自提交，回不去。要原子性只有显式 `BEGIN ... COMMIT`（或单条多值 INSERT / 存储过程）。在显式事务里，第 k 条失败只触发该语句的语句级回滚（InnoDB），事务仍在，必须自己 `ROLLBACK`，否则先前语句的改动还留在未提交事务里；死锁是例外，InnoDB 整体回滚。
+
+#### 逐条的副作用：计数、日志、binlog 都按语句算
+
+`thd->status_var.questions++` 在循环体中（`sql_parse.cc:2136`），一批 3 条 `Questions` 就 +3；general log 与 slow log 逐条记录（`log_slow_statement()` 在循环体、`general_log_write(..., qlen)` 用截到分号前的长度，`sql_parse.cc:5285` 把 `thd->query()` 截短正是为此）；binlog 也是逐条 event（未显式开事务时各自提交）。
 
 #### 每条语句各自的诊断区与权限
 

@@ -3220,7 +3220,7 @@ Json_diff_vector 的二进制格式：
 
 ```
 ha_innobase::update_row
- → calc_row_difference (ha_innodb.cc:9808)
+ → calc_row_difference (ha_innodb.cc:9310；调用点 :9813)
  → row_upd (row0umod.cc:160)
  → btr_cur_optimistic_update / btr_cur_pessimistic_update
  → lob::btr_store_big_rec_extern_fields(..., OPCODE_UPDATE) (lob0lob.cc:410)
@@ -3805,7 +3805,7 @@ Sql_cmd_update::update_single_table → ... → 求值新值
 ### 阶段 3：交给引擎
 
 ```
-ha_innobase::update_row → calc_row_difference (ha_innodb.cc:9808)
+ha_innobase::update_row → calc_row_difference (ha_innodb.cc:9310；调用点 :9813)
  → row_upd (row0umod.cc:160)
  → btr_cur_pessimistic_update (row0upd.cc:2943)     ← 有 extern 列必走 pessimistic
  → lob::btr_store_big_rec_extern_fields (lob0lob.cc:410)
@@ -3925,7 +3925,7 @@ Item_func_json_set_replace::val_json (item_json_func.cc:2368)
       → Value::has_space (:1410)
       → Value::update_in_shadow (:1727)  → TABLE::add_binary_diff (table.cc:7626)
 ha_innobase::update_row
-  → calc_row_difference (ha_innodb.cc:9808)
+  → calc_row_difference (ha_innodb.cc:9310；调用点 :9813)
   → lob::btr_store_big_rec_extern_fields (lob0lob.cc:410)
       → lob::update (lob0update.cc:96)
           → replace_inline (:501) / replace (:268)

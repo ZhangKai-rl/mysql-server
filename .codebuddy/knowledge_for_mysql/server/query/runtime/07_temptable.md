@@ -1,15 +1,24 @@
 # 07 内部临时表深度解析
 
+> **分工导航**：本篇讲**跨层载体**（server 为什么用"表"做物化、建表/键设计、RAM→mmap→InnoDB 降级链、error=135、各算子怎么用）。
+> 两个内存引擎各自独立成篇，本篇不再承载引擎实现细节：
+> - **TempTable 引擎自身** 9771 行（Storage / Block / Chunk / Row / Cell / 三种索引 / 分片 KV / lock-free 池 / handler 契约、WL#8117 奠基设计、mmap 中间层专章、历史 bug 与 WL 全表）：[`07_temptable_engine.md`](07_temptable_engine.md)
+> - **MEMORY(HEAP) 引擎自身** 5226 行（HP_BLOCK 分层树 / 定长行与 del_link / **线性哈希完整实现** / mysys TREE / ha_heap 契约、M1~M7 历史问题、算法复杂度）：[`07_memory_engine.md`](07_memory_engine.md)
+> - **两引擎横向对照**（引擎选择决策、五变量适用矩阵、迁移时静默改变的行为、性能回归与版本决策、MTR 实证）：[`07_engine_comparison.md`](07_engine_comparison.md)
+>
+> 四篇的分工：本篇讲**调用方与后果**（跨层降级、error=135 的 server 侧语义、各算子使用），两篇引擎专篇讲**引擎侧实现**，对照篇讲**选哪个与切换代价**。
+
 > 基于 MySQL 8.0.39 源码。本篇回答：**MySQL 为什么需要一个"临时表"层？两个内存引擎（TempTable / MEMORY）各是怎么实现的？内存不够时怎么一层层退到磁盘？**
 >
 > **边界**：本篇讲**内部临时表**这个通用载体（两个引擎的实现、建表设计、阈值与降级链、物化时的使用）。filesort 排序算法见 [`01_filesort.md`](01_filesort.md)；各场景为什么需要物化见对应篇（CTE、窗口、semi-join 等）。
 
 ## 目录
 
-- [概述](#概述)
+- [概述（含版本演进）](#概述)
 - [设计思想与理论基础](#设计思想与理论基础)
 - [核心实现](#核心实现)
-- [相关的系统变量/状态变量](#相关的系统变量状态变量)
+- [★ 本机制里的工程实现技法](#-本机制里的工程实现技法)
+- [可观测性](#可观测性)
 - [Misc](#misc)
 - [参考](#参考)
 
@@ -31,6 +40,23 @@
 本篇只讲前者。
 
 **在链路的哪个位置**：由优化器在 `make_tmp_tables_info` 阶段决定要不要用、建什么键；执行期由 `MaterializeIterator` / `TemptableAggregateIterator` 等算子建表、写入、扫描。它横跨优化器（决策）与执行器（使用）。
+
+### 版本演进
+
+> 本篇记"变了什么、在哪个版本变"；为什么变见 [`07_engine_comparison.md`](07_engine_comparison.md) 第一章与两篇引擎专篇。
+
+| 版本 | 变化 | WL / 出处 |
+|---|---|---|
+| 5.7 | 内部磁盘临时表可用 MyISAM；`ibtmp1` 表空间删除表后不归还 OS、需重启 | WL#11613 立项理由 |
+| **8.0.2** | **TempTable 取代 MEMORY 成为默认内存引擎**，引入 `internal_tmp_mem_storage_engine`、`temptable_max_ram`、PFS 双 key | 8.0.2 RN，WL#8117 |
+| 8.0.13 | TempTable 支持 BLOB/TEXT/JSON/GEOMETRY，含大字段的内部临时表不再必须落盘 | WL#11452 |
+| 8.0.16 | 磁盘侧固定 InnoDB，`internal_tmp_disk_storage_engine` 移除；`temptable_use_mmap` 引入 | 手册 10.4.4 |
+| 8.0.22 | MEMORY 表重启清空的 binlog 事件从 `DELETE` 改为 `TRUNCATE TABLE` | 手册 19.5.1.21 |
+| 8.0.23 | `temptable_max_mmap` 引入，防 mmap 文件打满 tmpdir | 手册 10.4.4 |
+| 8.0.26 | `temptable_use_mmap` 废弃；Bug#102468 修复 | WL#14124 |
+| 8.0.27 | session 设置 `internal_tmp_mem_storage_engine` 需特权 | 手册 10.4.4 |
+| **8.0.28** | **`tmp_table_size` 重新生效**，成为 TempTable 每表上限 | WL#14647（编号由 8.0.28 RN 确认，WL 页不公开） |
+| 8.0.37 / 8.4.1 / 9.1.0 | 修复 Bug#107700（TempTable 在 `GROUP BY ... COUNT(*)` 上比 MEMORY 慢约 3.7×，根因 allocator 反复销毁/重建 block） | Bug#107700 |
 
 ---
 
@@ -65,6 +91,8 @@ TempTable 引擎针对这个代价做了关键优化：**所有列定长时直�
 ```
 
 **为什么要插入 mmap 这一级？** 因为 ④ 的代价极高——它不是"把内存表刷到磁盘"，而是**新建一张 InnoDB 表 + 逐行拷贝 + 换掉 handler**。如果内存一满就做这件事，中等规模查询会频繁付出这个代价。mmap 让"内存不够"时先退到"用磁盘但还当内存用"的状态，程序完全无感，只是变慢。
+
+> ★ **② 这一级本身的完整实现**见 [`07_temptable_engine.md`](07_temptable_engine.md) 的「二·补 mmap 中间层」专章：`fetch()` 的 `O_TMPFILE`/`UNLINK_FILE` + `my_fallocator(0xa)` + `MAP_SHARED` + 立即 `my_close`、`Source` 写进 `Header` 第一个 `uintptr_t`、两级配额状态机与水位回落、PFS 双 key、以及"为什么 `Created_tmp_disk_tables` 不统计 mmap"。本篇只讲这一级在**降级链中的位置与后果**。
 
 **MEMORY 引擎没有 ①② 的分级**——它只有一个每表上限（`min(tmp_table_size, max_heap_table_size)`），一满就直接跳到 ④。
 
@@ -142,6 +170,20 @@ MEMORY 的行是**定长**的——`VARCHAR(255)` 列不管实际存 `"a"` 还�
 - **临时表没有统计信息**：优化器对临时表里有多少行只能靠估算，基于临时表的后续操作（join、再排序）代价估算可能严重偏离
 - **`temptable_max_ram` 是全局共享的**（不是每表、每会话）：一个会话跑个大查询把 1GiB 吃满，其他会话的临时表也会被迫走 mmap/磁盘。这是"全局预算"设计的必然代价
 - **`max_heap_table_size` 对 TempTable 完全不生效**（见阈值一节）——这是很容易记错的一条
+
+#### 简化假设与退化阈值
+
+"临时表能装下"这个前提在五个具体阈值处失效，每个阈值对应一种完全不同的退化形态：
+
+| 假设 | 阈值 | 失效后的形态 |
+|---|---|---|
+| 表能建在内存里 | `share->blob_fields != 0` 且引擎选 MEMORY | 建表阶段直接改选 InnoDB（**不是**写入后降级），TempTable 分支则放行 |
+| 行能放进一个 Storage 页 | 全定长且 `rec_buff_length ≥ 65520` | `number_of_elements_per_page() == 0` → `Result::TOO_BIG_ROW`，建表失败 |
+| 单表能装进每表上限 | `tmp_table_size`（8.0.28 起对 TempTable 生效） | 135 → `create_ondisk_from_heap()` 换 InnoDB，**全表逐行拷贝** |
+| 全局配额还够分配一个整块 | `temptable_max_ram` + `temptable_max_mmap`（各 1 GiB，进程共享） | 135；注意粒度是**整块**（1→512 MiB 指数增长），剩余额度可能还有几百 MiB 就提前触发 |
+| mmap 后备层可用 | `temptable_use_mmap=OFF` 或 `temptable_max_mmap=0` 或 tmpdir 不可写/ENOSPC | 直接跳到 InnoDB；`MMAP::threshold()` 返回 0 时第二级被整体跳过 |
+
+> 阈值之间的**顺序**决定了用户看到什么：先撞每表上限 → 135 且 opt_trace 记 `memory_table_size_exceeded`；先撞全局配额 → 同样是 135，但 `physical_ram` 已接近 `temptable_max_ram`。**135 本身无子码**，两者只能靠外部指标区分。
 
 ### 理论溯源
 
@@ -656,131 +698,23 @@ inline Cell_calculator::Cell_calculator(const KEY_PART_INFO &mysql_key_part)
 
 `compare()` 只比较 `min(lhs_num, rhs_num)` 个 cell——**这正是前缀搜索（prefix search）能工作的原因**，注释里写得很清楚。
 
-#### MEMORY：定长行 + hash/BTREE
+#### MEMORY：见独立专篇
 
-MEMORY（`ha_heap` 家族）是 MySQL 最老的引擎之一：
+MEMORY(`storage/heap`) 是 MySQL 最老的引擎之一，5226 行源码，与 TempTable 的问题域完全不同（定长行 / 线性哈希 / `del_link` 空闲链 / 表级锁 / 进程内不持久）。**为避免两引擎混在一篇，全部实现细节与历史问题已拆到 [`07_memory_engine.md`](07_memory_engine.md)**：
 
-- 行**定长**（`hp_create` 里按 `reclength` 计算，注释提到 "so the record length should be at least sizeof(uchar*)"）
-- 支持 hash（`hp_hash`）与 BTREE（`hp_rkey`）索引
-- **不支持 BLOB/TEXT**（见引擎选择）
-- 不支持 BIT 字段索引（见前面的 `MARKER_BIT` 注释）
+- 存储结构：`HP_SHARE` / `HP_BLOCK` 分层 `HP_PTRS` 树（128 路、最多 5 层）、`hp_find_block()` 的 O(1) 地址换算、`heap_create()` / `init_block()` 的槽大小推导
+- 定长行与删除链：`pos[reclength]` 删除标记、`del_link` 把槽前 8 字节复用成链指针、`next_free_record_pos()` 的"复用优先于表满检查"
+- 索引：**线性哈希** `hp_mask()` + `hp_write_key()` 的桶分裂 + `HASH_INFO` 冲突链；BTREE 实为 `mysys/tree.cc` 的 TREE（红黑树）
+- `ha_heap` 契约、`max_heap_table_size` 换算链、表满 135 路径、显式表 vs 内部临时表的差异
+- 历史问题 M1~M7（定长放大 / 无 BLOB / 表锁 / 重启清空与复制 / DELETE 不回收 / HASH 局限 / 两个 size 参数混淆）与有编号的 bug
 
-**定长行的铁证**（`storage/heap/hp_write.cc`）——写入就是 `memcpy` 固定 `reclength`，行尾多 1 字节做"未删除"标记：
+本节只保留**本篇（跨层载体）必需的三条结论**：
 
-```cpp
-int heap_write(HP_INFO *info, const uchar *record) {
-  ...
-  if (!(pos = next_free_record_pos(share))) return my_errno();   // ★ 表满 → HA_ERR_RECORD_FILE_FULL
-  share->changed = 1;
+1. MEMORY **支持 VARCHAR**，但行存储是定长 `reclength`（VARCHAR 按最大长度占位）；**BLOB/TEXT 不支持**（`share->blob_fields != 0` 时 SQL 层直接改选磁盘引擎）
+2. MEMORY 的"满"是 `max_heap_table_size` 导出的**每表上限**，直接在 `next_free_record_pos()` 抛 `HA_ERR_RECORD_FILE_FULL`，**没有 mmap 中间层**，所以降级链只有"内存 → InnoDB"两级
+3. 显式 `CREATE TABLE ... ENGINE=MEMORY` 满了就把 135 → `ER_RECORD_FILE_FULL`(1114) 报给用户；只有**内部临时表**才被 `create_ondisk_from_heap()` 换成 InnoDB
 
-  for (keydef = share->keydef, end = keydef + share->keys; keydef < end; keydef++) {
-    if ((*keydef->write_key)(info, keydef, record, pos)) goto err;
-  }
-
-  memcpy(pos, record, (size_t)share->reclength);   // ★ 定长：整行按 reclength 拷贝
-  pos[share->reclength] = 1;                       // Mark record as not deleted
-  ...
-}
-```
-
-行存储块在 `hp_create.cc` 里按 `reclength + 1` 初始化，每个槽位大小恒定：
-
-```cpp
-/* storage/heap/hp_create.cc */
-  recbuffer = (uint)(reclength + sizeof(uchar **) - 1) & ~(sizeof(uchar **) - 1);
-  block->recbuffer = recbuffer;                    // ★ 每个记录槽固定 recbuffer 字节
-```
-
-**两种索引由两个函数指针分派**（`HP_KEYDEF::write_key`）：BTREE 走红黑树，HASH 走自实现的桶 + 链。
-
-```cpp
-/* storage/heap/hp_write.cc —— BTREE 索引插入：就是一棵 TREE（红黑树） */
-int hp_rb_write_key(HP_INFO *info, HP_KEYDEF *keyinfo, const uchar *record,
-                    uchar *recpos) {
-  heap_rb_param custom_arg;
-  custom_arg.keyseg = keyinfo->seg;
-  custom_arg.key_length = hp_rb_make_key(keyinfo, info->recbuf, record, recpos);
-  if (keyinfo->flag & HA_NOSAME) {
-    custom_arg.search_flag = SEARCH_FIND | SEARCH_UPDATE;
-    keyinfo->rb_tree.flag = TREE_NO_DUPS;          // ★ 唯一键靠 TREE_NO_DUPS，插入失败→DUPP_KEY
-  } else {
-    custom_arg.search_flag = SEARCH_SAME;
-    keyinfo->rb_tree.flag = 0;
-  }
-  if (!tree_insert(&keyinfo->rb_tree, (void *)info->recbuf,
-                   custom_arg.key_length, &custom_arg)) {
-    set_my_errno(HA_ERR_FOUND_DUPP_KEY);
-    return 1;
-  }
-  ...
-}
-```
-
-HASH 索引的结构（`hp_write.cc` 的注释即为权威说明）：
-
-```
-Hash index uses HP_BLOCK structure as a 'growable array' of HASH_INFO structs.
-hp_mask(hp_rec_hashnr()) maps hash entries values to hash array positions.
-If there are several hash entries with the same hash array position P,
-they are connected in a linked list via HASH_INFO::next_key.
-```
-
-**key 的元数据结构是 `HP_KEYDEF`（含 `HA_KEYSEG *seg`）与 `HA_KEYSEG`**，不是什么 `HEAP_KEY`：
-
-```cpp
-/* include/heap.h */
-struct HP_KEYDEF /* Key definition with open */
-{
-  uint flag{0};       /* HA_NOSAME | HA_NULL_PART_KEY */
-  uint keysegs{0};    /* Number of key-segment */
-  uint length{0};     /* Length of key (automatic) */
-  uint8 algorithm{0}; /* HASH / BTREE */
-  HA_KEYSEG *seg{nullptr};
-  HP_BLOCK block;     /* Where keys are saved */
-  ha_rows hash_buckets{0};
-  TREE rb_tree;
-  int (*write_key)(HP_INFO *info, HP_KEYDEF *keyinfo, const uchar *record, uchar *recpos){nullptr};
-  int (*delete_key)(HP_INFO *info, HP_KEYDEF *keyinfo, const uchar *record, uchar *recpos, int flag){nullptr};
-  uint (*get_key_length)(HP_KEYDEF *keydef, const uchar *key){nullptr};
-};
-```
-
-**MEMORY 的"满"是每表上限，直接抛 `HA_ERR_RECORD_FILE_FULL`**（没有 mmap 中间层）：
-
-```cpp
-/* storage/heap/hp_write.cc —— next_free_record_pos() */
-  if (!(block_pos = (info->records % info->block.records_in_block))) {
-    if ((info->records > info->max_records && info->max_records) ||
-        (info->data_length + info->index_length >= info->max_table_size)) {
-      set_my_errno(HA_ERR_RECORD_FILE_FULL);        // ★ 直接从内存跳到 InnoDB
-      return nullptr;
-    }
-    ...
-```
-
-`max_table_size` 在 `ha_heap.cc` 里取自 `max_heap_table_size`，并据此反推 `max_records`：
-
-```cpp
-  hp_create_info->max_table_size = current_thd->variables.max_heap_table_size;
-  max_rows = (ha_rows)(hp_create_info->max_table_size / mem_per_row);
-  if (share->max_rows && share->max_rows < max_rows) max_rows = share->max_rows;
-  hp_create_info->max_records = (ulong)max_rows;
-```
-
-其中 `mem_per_row` 已把索引开销算进去——HASH 每行 `sizeof(HASH_INFO)`，BTREE 每行 `sizeof(TREE_ELEMENT) + key_length + sizeof(char*)`：
-
-```cpp
-      case HA_KEY_ALG_HASH:
-        keydef[key].algorithm = HA_KEY_ALG_HASH;
-        mem_per_row += sizeof(HASH_INFO);
-        break;
-      case HA_KEY_ALG_BTREE:
-        keydef[key].algorithm = HA_KEY_ALG_BTREE;
-        mem_per_row += sizeof(TREE_ELEMENT) + pos->key_length + sizeof(char *);
-        break;
-```
-
-> ⚠️ **一处常见误传**：说"MEMORY 不支持变长列"。准确说法是——MEMORY **支持 VARCHAR**（`ha_heap.cc` 里 `HA_KEYTYPE_VARTEXT1/2` 有专门分支），但**行存储本身是定长 `reclength`**（VARCHAR 按最大长度占位），且 **BLOB/TEXT 不支持**（`share->blob_fields != 0` 时 SQL 层直接改选磁盘引擎）。
+> 8.0.39 的符号名与旧资料差异很大：结构体定义在 `include/heap.h`（不是 `heapdef.h`），`hp_create` 实为 `heap_create`，`_hp_find_block` 等无下划线前缀。按旧名检索会一无所获，专篇 1.3 有完整校准表。
 
 #### 对比
 
@@ -791,7 +725,7 @@ struct HP_KEYDEF /* Key definition with open */
 | BIT 索引 | ✅ | ❌ 不能索引 BIT |
 | 索引实现 | C++ 容器（`Tree`/`Hash_unique`/`Hash_duplicates`） | `hp_hash` / `hp_rkey` |
 | 默认索引算法 | hash | 依声明（内部临时表多为 hash） |
-| rowid | `Storage::Element*` 指针 | 行在块内的位置 |
+| rowid | `Storage::Element*` 裸地址（8 B） | `HP_HEAP_POSITION{ptr, record_no}`（16 B，裸地址 + 扫描序号），都不是行号 |
 | 内存上限 | `temptable_max_ram`（全局）+ `tmp_table_size`（每表） | `min(tmp_table_size, max_heap_table_size)`（每表） |
 | 超限后 | mmap → RECORD_FILE_FULL → InnoDB | 直接 RECORD_FILE_FULL → InnoDB |
 
@@ -1524,6 +1458,182 @@ PSI_memory_info pfs_info[] = {
 };
 ```
 
+### ★ error=135 的协议语义：「全局配额耗尽」这个说法要拆开理解
+
+> 前面几节讲的是"配额怎么判"，这里讲"判完之后抛出来的那个 135 到底是什么、谁接、用户看不看得见"。**135 不是给用户看的错误，而是 TempTable 与 SQL 层约定的一个降级信号**。
+
+#### 135 是什么码：handler 内部码，不是客户端错误号
+
+```cpp
+/* include/my_base.h */
+#define HA_ERR_OUT_OF_MEM 128
+#define HA_ERR_RECORD_FILE_FULL 135        // "No more room in file"
+
+/* storage/temptable/include/temptable/result.h */
+enum class Result {
+  OK = 0,
+  OUT_OF_MEM = HA_ERR_OUT_OF_MEM,               // 128
+  RECORD_FILE_FULL = HA_ERR_RECORD_FILE_FULL,   // ★ 135，直接绑同一个数字
+  END_OF_FILE = HA_ERR_END_OF_FILE,
+  FOUND_DUPP_KEY = HA_ERR_FOUND_DUPP_KEY,
+  ...
+};
+
+/* storage/temptable/src/handler.cc */
+#define DBUG_RET(result) return static_cast<int>(result)   // ★ 无映射表，原样强转
+```
+
+⇒ `Result` 枚举值本身就是 `HA_ERR_*`，`DBUG_RET` 只做 `static_cast<int>`，**异常值从 C++ 异常一路原样成为 handler 返回值 135**，中间没有任何翻译。`result.cc` 里 `RECORD_FILE_FULL` 只对应字符串 `"RECORD_FILE_FULL"`，**没有子码、没有原因字段**。
+
+客户端看到的 `ERROR 1114 (HY000): The table '%-.192s' is full` 是另一层的东西——`ER_RECORD_FILE_FULL`，要经 `handler::print_error()` 转换：
+
+```cpp
+/* sql/handler.cc —— handler_errmsgs 消息表初始化 */
+SETMSG(HA_ERR_RECORD_FILE_FULL, ER_DEFAULT(ER_RECORD_FILE_FULL));
+
+/* sql/handler.cc —— print_error() */
+case HA_ERR_RECORD_FILE_FULL:
+case HA_ERR_INDEX_FILE_FULL: {
+  textno = ER_RECORD_FILE_FULL;                  // ★ 135 → 1114 在这里发生
+  LogErr(ERROR_LEVEL, ER_SERVER_RECORD_FILE_FULL, table_share->table_name.str);
+  break;
+}
+...
+my_error(textno, errflag, table_share->table_name.str, error);
+```
+
+⇒ **135 与 1114 是两个层次的错误码，正常路径下不会同时出现**：135 被降级逻辑吞掉，用户什么也看不到；只有走到 `print_error` 才会变成 1114 并同时写一条 `ER_SERVER_RECORD_FILE_FULL` 到 error log。
+
+#### "全局配额"与"耗尽"的精确含义
+
+- **全局**＝`temptable_max_ram`（默认 1 GiB）+ `temptable_max_mmap`（默认 1 GiB）两个 `GLOBAL_VAR`，由 `MemoryMonitor` 的两个 `static std::atomic<size_t> ram / mmap`（`storage/temptable/src/allocator.cc`）记账。**进程级一张预算表，所有会话、所有临时表共享**——不是每会话、不是每表。一个会话吃满，别的会话建表也会拿到 135。
+- 这是**软限额**，不是 OS 内存耗尽：机器还有大量空闲 RAM，只要计数器到 1 GiB 就抛。
+- **"耗尽"不等于"已用字节 == 阈值"**。判定粒度是整块，且块按 1→2→4→…→512 MiB 指数增长；上一节的 `increase(block_size)` 试算 + 失败 `decrease()` 回滚意味着：抛 135 的条件是**剩余额度装不下一个整块**，配额可能还剩几百 MiB 就提前触发。
+- `fetch_add` 先占再判、失败 `fetch_sub` 回滚，是"试算—提交/回滚"模式。并发窗口内其他线程会看到被临时抬高的水位，因此策略偏保守：宁可提前落盘，也不让配额被突破（此条为原子操作序列的推论，未实测）。
+- `temptable_use_mmap = false` 时 `MMAP::threshold()` 返回 0，第二级直接跳过，RAM 一到顶就 135。
+
+#### 135 抛出后：被静默拦截，查询继续正常完成
+
+| 发生阶段 | 拦截点 | 动作 |
+|---|---|---|
+| 建表 | `sql/sql_tmp_table.cc` `create_tmp_table_with_fallback()` | `error == HA_ERR_RECORD_FILE_FULL && db_type() == temptable_hton` → `get_new_handler(..., innodb_hton)` 重建 |
+| 写入 / 更新 / 聚合 | `create_ondisk_from_heap()` | **只认 135**：`if (error != HA_ERR_RECORD_FILE_FULL) print_error(ME_FATALERROR)`；等于 135 → 新建 InnoDB 表 + `ha_rnd_next` / `ha_write_row` 逐行搬迁 + 换 handler |
+
+调用 135 的 iterator 很多，全部先经 `create_ondisk_from_heap()`：`composite_iterators.cc`（物化、`spill_to_disk_and_retry_update_row`、`TemptableAggregateIterator::move_table_to_disk`）、`window_iterators.cc`（窗口 frame buffer）、`sql_executor.cc`、`sql_union.cc`、`table_function.cc`、`sql_update.cc`、`uniques.cc`、`item_sum.cc`、`sql_show.cc`。
+
+`mysql-test/t/temptable_error_injection.test` 用 `DBUG_EXECUTE_IF("temptable_create_return_full", throw Result::RECORD_FILE_FULL;)` 人为造 135，result 文件里查询仍返回 `COUNT(*)=1`——**降级对用户完全透明**。`opt_trace` 只留下 `"converting_tmp_table_to_ondisk"` + `"cause": "memory_table_size_exceeded"` 供事后诊断。
+
+`ME_FATALERROR`（`my_sys.h`，Fatal statement error）在这里的作用是：非 135 的错误走 `print_error` 时把它标为语句级 fatal，**禁止 `INSERT IGNORE ... SELECT` / 条件 handler 把它降级成 warning**（源码注释原文即此）。同时注意 `is_ignorable_error()` 白名单里没有 135——135 不能被 IGNORE 吞成 warning，只能由 `create_ondisk_from_heap()` 主动拦截。
+
+#### 术语辨析：不是「内存表转物化表」，也没有 `create_table_on_disk`
+
+两个常见误解要先拆掉：
+
+1. **物化不是一种表，是一个执行动作**——把子查询结果（或分组/去重/集合运算的中间结果）写进一张内部临时表。这个动作从 `MaterializeIterator::Init()` 建表那一刻就在进行；135 发生在**逐行 `ha_write_row` 的中途**，物化没有"变成"什么，只是**换个存储引擎继续往下写**。准确说法是「内部临时表引擎降级 / spill to disk」。
+2. **大量走 135 的场景根本不是物化算子**：GROUP BY 的 `TemptableAggregateIterator`、`Unique_on_insert` 去重、窗口 frame buffer、semi-join DuplicateWeedout、`sql_show` 的 schema 表收集……它们共用同一张内部临时表和同一条降级链。把载体叫"物化表"会把 `MaterializeIterator` 这一个算子与"临时表这个通用载体"混为一谈。
+
+函数名对照（**全仓无 `create_table_on_disk` / `create_ondisk_table`**）：
+
+| 时机 | 函数 | 位置与作用 |
+|---|---|---|
+| 建表期（`create()` 就返回 135） | `create_tmp_table_with_fallback()` | `sql/sql_tmp_table.cc`，`static`；换 `innodb_hton` 直接重建 |
+| 写入期（`ha_write_row` 返回 135） | **`create_ondisk_from_heap()`** | `sql/sql_tmp_table.cc`，非 static，声明在 `sql_tmp_table.h` |
+| iterator 侧包装 | `TemptableAggregateIterator::move_table_to_disk()`、`spill_to_disk_and_retry_update_row()` | `composite_iterators.cc`，只做转调 + 重建索引 |
+
+`create_ondisk_from_heap` 名字里的 **"heap" 是历史遗留**（MEMORY 引擎旧称 heap），现在同时管 TempTable——函数开头的判断即 `if (db_type != heap_hton) { if (db_type != temptable_hton) 报错; }`。它的注释头原文：*"creates a disk-based temporary table, copies all records from the MEMORY table into this new table, deletes the old table and switches to use the new table within the table handle"*——注意最后是 **within the table handle**，不是换一张表。
+
+**完整调用栈**：
+
+```
+MaterializeIterator::Init() / TemptableAggregateIterator / window / Unique_on_insert ...
+  ├─ instantiate_tmp_table(thd, table)                       sql/sql_tmp_table.cc
+  │    ├─ setup_tmp_table_handler()                         选内存还是磁盘引擎
+  │    ├─ create_tmp_table_with_fallback(thd, table)        ★ 建表期路径①
+  │    │    └─ table->file->create() 返回 135 && temptable_hton
+  │    │         → get_new_handler(..., innodb_hton) + create() 重试
+  │    └─ open_tmp_table(table)
+  │
+  └─ 循环：ha_write_row(table->record[0])
+       └─ 返回 HA_ERR_RECORD_FILE_FULL(135)
+            └─ create_ondisk_from_heap(thd, wtable, 135, insert_last_record, ...)  ★ 写入期路径②
+                 ├─ TABLE_SHARE share = std::move(*old_share)
+                 │    share.db_plugin = ha_lock_engine(thd, innodb_hton)   ← 硬编码 InnoDB
+                 ├─ for each TABLE in Derived_refs_iterator（含 CTE 全部克隆）:
+                 │    ├─ new_table.file = get_new_handler(&share, ..., innodb_hton)
+                 │    ├─ create_tmp_table_with_fallback(thd, &new_table)    ← 复用路径①建表
+                 │    ├─ open_tmp_table(&new_table)
+                 │    ├─ 【仅 wtable】ha_rnd_next(record[1]) → ha_write_row(record[1]) 逐行搬迁
+                 │    │                + insert_last_record 补写触发溢出的那一行
+                 │    ├─ 关闭/删除内存表：temptable → ha_drop_table；MEMORY → ha_close
+                 │    └─ Replace the guts：destroy(old file)，把 new_table 的 s/file/record[]/mem_root 灌回原 TABLE
+                 └─ *old_share = std::move(share)     所有克隆的 s 指针重新一致
+       └─ 回到 iterator：ha_index_init(0,false) 重建索引
+                        + RepositionCursorAfterSpillToDisk() 通知递归 reader
+```
+
+**物化并没有中断。** `MaterializeIterator::MaterializeQueryBlock()` 在 135 之后 `continue` 回循环写下一行：
+
+```cpp
+/* sql/iterators/composite_iterators.cc */
+    error = t->file->ha_write_row(t->record[0]);
+    if (error == 0) { ++*stored_rows; continue; }
+    // create_ondisk_from_heap will generate error if needed.
+    if (!t->file->is_ignorable_error(error)) {
+      bool is_duplicate;
+      if (create_ondisk_from_heap(thd(), t, error,
+                                  /*insert_last_record=*/true,
+                                  /*ignore_last_dup=*/true, &is_duplicate))
+        return true; /* purecov: inspected */
+      // Table's engine changed; index is not initialized anymore.
+      if (t->hash_field) t->file->ha_index_init(0, false);
+      if (!is_duplicate &&
+          (t->is_union_or_table() || query_block.m_operand_idx == 0))
+        ++*stored_rows;
+
+      // Inform each reader that the table has changed under their feet,
+      // so they'll need to reposition themselves.
+      for (const materialize_iterator::QueryBlock &query_b :
+           m_query_blocks_to_materialize) {
+        if (query_b.is_recursive_reference) {
+          query_b.recursive_reader->RepositionCursorAfterSpillToDisk();
+        }
+      }
+    } else {
+      // An ignorable error means duplicate key, ie. we deduplicated
+      // away the row.
+    }
+```
+
+`stored_rows` 计数继续、索引重新 init、递归 reader 重定位，然后照常写下一行。**对用户、对上层算子，这是一次透明的中途换引擎，不是一次新的物化。**
+
+#### ★ 135 反推不出「全局配额耗尽」
+
+同一个 135 至少有 5 类来源，SQL 层不区分、一律降级：
+
+| 触发原因 | 源码位置 |
+|---|---|
+| 全局 RAM + MMAP 配额都放不下新块 | `allocator.h` `Prefer_RAM_over_MMAP_policy::block_source()` |
+| **每表** `tmp_table_size` 超限 | `allocator.h` `Prefer_RAM_over_MMAP_policy_obeying_per_table_limit::block_source()` |
+| mmap / 临时文件创建 / `my_fallocator` / `my_mmap` 系统调用失败 | `memutils.h` `Memory<Source::MMAP_FILE>::allocate()` / `fetch()` |
+| MEMORY（`heap`）引擎表满 | `heap` 引擎同样返回 `HA_ERR_RECORD_FILE_FULL` |
+| DBUG 注入 | `temptable_create_return_full` / `temptable_allocator_record_file_full` / `temptable_fetch_from_disk_return_null` |
+
+⇒ **`error=135` 的语义只是"这个内存表装不下了，请降级"**，不承诺是哪一级、哪个配额、哪个引擎。因此"全局配额耗尽(error=135)"是常见的简化说法，严格讲应写成"内存临时表额度或后备层不可用，返回 135 并触发落盘"；要定位得结合 `temptable_max_ram` / `temptable_max_mmap` / `temptable_use_mmap` / `tmp_table_size` 的当前值、`Created_tmp_disk_tables`、opt_trace 的 `converting_tmp_table_to_ondisk`，而不是靠错误码本身。
+
+#### 何时 135 才真的变成用户可见错误 / 128 的对照
+
+| 情形 | 结果 |
+|---|---|
+| 135 且引擎是 `heap_hton` / `temptable_hton` | **静默降级**到 InnoDB，用户无感 |
+| 135 但引擎是别的（如已落盘又报满） | `print_error(ME_FATALERROR)` → **1114** 且 fatal |
+| create 阶段换 InnoDB 重建仍失败 | `print_error(error, MYF(0))` → 1114 或 InnoDB 自己的错误 |
+| 搬迁过程中 `ha_write_row` 失败 | 报**新 InnoDB 表**的错误码（`sql_tmp_table.cc` `err_after_open`），不再是 135 |
+| `HA_ERR_OUT_OF_MEM`(**128**) | **不降级**，`print_error(ME_FATALERROR)` → `ER_OUT_OF_RESOURCES`(1041) |
+
+128 来自 `Memory<Source::RAM>::allocate()` 的 `malloc`/NUMA 分配返回 nullptr、`std::bad_alloc`、以及 `Handler::create()` 的 `catch (...)` 兜底。**135 可恢复、128 不可恢复**——这条分界就是"配额"与"真 OOM"的区别。
+
+> 一个实现侧的观察：`Handler` 只有 6 个方法有 `try/catch`（`create` / `delete_table` / `open` / `index_read` / `index_next_conditional` / `index_prev`），`write_row` / `update_row` / `rnd_next` 等都没有——因为 `Result` 异常已在更内层的 `Table::insert` / `Row::copy_to_own_memory` / `Index::insert` 里被收敛成返回值了。代价是这些无 catch 的方法对 STL 容器抛出的 `std::bad_alloc` 等**非 Result 异常没有兜底**，会穿过 handler ABI；只有 `create()` 有 `catch (...)` 全兜底。
+
 ### 降级到磁盘：两条路径
 
 #### 路径 ①：建表时就决定用磁盘
@@ -1730,6 +1840,85 @@ bool create_ondisk_from_heap(THD *thd, TABLE *wtable, int error,
 - 触发转换的那一行（把表撑满的那行）单独用 `insert_last_record` 补写（`table->record[0]`）
 - **CTE 共享表要连所有克隆一起转**：外层 `while (true)` 遍历 `Derived_refs_iterator`，把每个引用者都转到新引擎——否则有的引用指向内存表、有的指向磁盘表就乱了
 - 转换会写入 optimizer trace：`converting_tmp_table_to_ondisk` / `cause: memory_table_size_exceeded`——**排查"为什么突然变慢"的关键证据**
+
+#### ★ 收尾：不是"换成另一张表"，是同一个 `TABLE` 被换掉内脏
+
+> **这段在做什么**：搬完数据后，把**原 `TABLE` 对象**的引擎相关成员整体替换成新表的内容，但保留调用方手里的 `TABLE *` 不变；最后把新 `TABLE_SHARE` 搬回原地址，使所有 CTE 克隆持有的 `s` 指针继续有效。
+
+```cpp
+/* sql/sql_tmp_table.cc —— create_ondisk_from_heap() 尾部 */
+
+      /* remove heap table and change to use on-disk table */
+      if (table->s->db_type() == temptable_hton) {
+        /* Drop the in-memory temptable. */
+        table->file->ha_drop_table(table->s->table_name.str);
+      } else {
+        // Closing the MEMORY table drops it if its ref count is down to zero
+        (void)table->file->ha_close();
+      }
+      share.tmp_open_count--;
+    }
+
+    /*
+      Replace the guts of the old table with the new one, although keeping
+      most members.
+    */
+    destroy(table->file);                        // ★ 旧 handler 销毁（注意与路径①不同）
+    table->s = new_table.s;
+    table->file = new_table.file;
+    table->db_stat = new_table.db_stat;
+    table->in_use = new_table.in_use;
+    table->no_rows = new_table.no_rows;
+    table->record[0] = new_table.record[0];
+    table->record[1] = new_table.record[1];
+    assert(table->mem_root.allocated_size() == 0);
+    assert(new_table.mem_root.allocated_size() == 0);
+    table->mem_root = std::move(new_table.mem_root);
+
+    // Point 'table' back to old_share; *old_share will be updated after loop.
+    table->s = old_share;                       // ★ 先指回原 share 地址
+    /* Update share-dependent pointers cached in 'table->file' and in read_set/write_set. */
+    table->file->change_table_ptr(table, table->s);
+    table->file->set_ha_share_ref(&table->s->ha_share);
+    table->use_all_columns();
+
+  }  // End of tables-processing loop
+
+  plugin_unlock(nullptr, old_plugin);
+  share.db_plugin = my_plugin_lock(nullptr, &share.db_plugin);
+  *old_share = std::move(share);                // ★ 新内容搬回原地址，所有克隆的 s 仍有效
+
+  /*
+    Now old_share is new, and all TABLEs in Derived_refs_iterator point to
+    it, and so do their table->file: everything is consistent.
+  */
+  if (save_proc_info)
+    thd_proc_info(thd, (!strcmp(save_proc_info, "Copying to tmp table")
+                            ? "Copying to tmp table on disk"
+                            : save_proc_info));  // ★ SHOW PROCESSLIST 里能看到的状态变化
+  return false;
+
+err_after_open:
+  if (write_err) {
+    new_table.file->print_error(write_err, MYF(0));   // ★ 搬迁期失败报的是新 InnoDB 表的错
+  }
+  if (table->file->inited) (void)table->file->ha_rnd_end();
+  (void)new_table.file->ha_close();
+err_after_create:
+  new_table.file->ha_delete_table(new_table.s->table_name.str, nullptr);
+err_after_alloc:
+  destroy(new_table.file);
+err_after_proc_info:
+  thd_proc_info(thd, save_proc_info);
+```
+
+三点：
+
+1. **与路径①的不对称**：路径①的 `create()` 失败时直接覆盖 `table->file`、旧 handler 未销毁（建表还没成功，没有资源要回收）；路径②这里显式 `destroy(table->file)`。知识库前文"换引擎时旧 handler 没被销毁"那句只适用于**路径①**。
+2. **`table->s = new_table.s` 之后又改回 `old_share`**：循环内先用栈上的临时 `share` 建 handler，循环外 `*old_share = std::move(share)` 才把新内容落回原地址。这样 CTE 的所有克隆 `TABLE` 持有的 `TABLE_SHARE *` 全程有效，不需要逐个改指针。源码注释 *"everything is consistent"* 说的就是这件事。
+3. **上层 iterator 手里的 `TABLE *` 从头到尾没变**——这正是本篇「天然支持溢出」设计判断的代码级证据：**换 handler 就等于换存储介质，上层代码不用改**。换完只需 `ha_index_init` 重建索引、通知递归 reader 重定位游标。
+
+> 递归 CTE 的游标重定位不能简单"恢复位置"：MEMORY 与 InnoDB 的 `position()` 返回的行标识格式不同，所以 `reposition_innodb_cursor()` 按 InnoDB intrinsic table 的自增 PK（第 N 行 PK=N，6 字节大端，见 `encode_innodb_position()`）重新 `ha_rnd_pos()` 到插入序的第 N 行。
 
 ### 执行期：物化、聚合与共享
 
@@ -2004,7 +2193,71 @@ bool TemptableAggregateIterator<Profiler>::move_table_to_disk(int error_code,
 
 ---
 
-## 相关的系统变量/状态变量
+## ★ 本机制里的工程实现技法
+
+> 引擎内部的 C++ 技巧（bump allocator、模板策略、lock-free 池、线性哈希）在 [`07_temptable_engine.md`](07_temptable_engine.md) 与 [`07_memory_engine.md`](07_memory_engine.md) 的技法章；本章只写**载体层特有**的三个模式——它们回答"为什么换介质这件事在上层完全无感"。
+
+### 一、复杂体系与设计模式：用存储引擎多态实现"换介质"（Strategy 的容器级应用）
+
+**不是**为临时表设计一套"内存/磁盘"抽象，而是**直接复用 handler 接口**：
+
+| 层次 | 内存侧 | 磁盘侧 | 上层看到 |
+|---|---|---|---|
+| 建表 | `create_tmp_table_with_fallback()` 先试 `temptable_hton` | 135 后 `get_new_handler(..., innodb_hton)` 重建 | 同一个 `TABLE*` |
+| 写入 | `ha_write_row` → `Table::insert` | `ha_write_row` → `ha_innobase::write_row` | 同一个 `ha_write_row` 调用点 |
+| 读取 | `ha_rnd_next` / 索引扫描 | 同左，InnoDB 实现 | 同一个迭代器代码 |
+
+**收益**：`MaterializeIterator`、`TemptableAggregateIterator`、`Unique_on_insert`、窗口 frame buffer 全部不用知道底层是什么引擎，只需要在 135 时调一次降级函数。
+**代价**：每行都要走 record 格式打包/解包与虚函数分派——这正是"临时表比专用内存结构重"的来源；换来的是"溢出"这件事不需要每个算子自己实现序列化。
+
+### 二、复杂体系与设计模式：换内脏（object surgery）而不是换对象
+
+降级时不新建 `TABLE` 对象，而是 `destroy(table->file)` 后把新表的 `file`/`record[0]`/`record[1]`/`mem_root` 灌进原对象，`table->s` 最后指回 `old_share`，再由 `*old_share = std::move(share)` 把新 share 内容搬回原地址。
+
+| 维度 | 换对象（放弃的方案） | 换内脏（实际实现） |
+|---|---|---|
+| 上层持有的 `TABLE*` | 必须逐个改指针 | **全程不变** |
+| CTE 克隆持有的 `TABLE_SHARE*` | 必须遍历所有克隆改 `s` | 地址不变，`*old_share = std::move(...)` 一次搞定 |
+| 需要额外做的 | 重建所有引用关系 | 只需 `ha_index_init` 重建索引 + `RepositionCursorAfterSpillToDisk()` 通知递归 reader |
+
+**代价**：这是典型的"手工保证不变量"——`record[0]`/`record[1]`/`mem_root`/`db_stat`/`in_use` 任何一个漏搬都会造成悬空或状态不一致；源码里用两个 `assert(mem_root.allocated_size() == 0)` 兜底。这也是为什么它写在 `create_ondisk_from_heap()` 内部、而不是做成通用的 `replace_storage_engine()`。
+
+### 三、复杂体系与设计模式：表结构复用的"工厂 + 标记"（`create_tmp_table` 的取巧）
+
+优化器建内部临时表时并不重新设计列，而是**从表达式/原表字段派生** `Field`，再打上 `MARKER_BIT` 之类的标记：
+
+```cpp
+/* 派生列的几种来源：原表字段 / Item 表达式 / 常量 */
+create_tmp_field()             // 总入口，按 Item 类型分派
+  ├─ create_tmp_field_from_field()   // 直接复用原 Field（可零拷贝）
+  └─ create_tmp_field_from_item()    // 为表达式新建 Field
+```
+
+| 技法 | 收益 | 代价 / 反直觉处 |
+|---|---|---|
+| 复用原 `Field` 而非新建 | 定长列能走整行 `memcpy` 快路径（`m_all_columns_are_fixed_size`） | 一旦混入一个表达式列，整表退化为 `Row` 对象 + 每列深拷贝 |
+| `hash_field` 作为隐藏哈希列 | GROUP BY / DISTINCT 去重只需比较一个整数 | 需要 `ha_index_init(0)` 维护隐藏索引；降级换引擎后必须重建索引 |
+| `MARKER_BIT` 标记 | 让同一 `Item` 在不同上下文复用而不混淆 | MEMORY 引擎不能索引 BIT 字段，必须转成 64 位整型——引擎能力不足处打补丁的典型 |
+
+> 判据自检：读完本章应能回答"为什么降级对上层透明""为什么不用新建 TABLE""为什么临时表的列常常能零拷贝"——这三条正是载体层与引擎层的分界线。
+
+---
+
+## 可观测性
+
+> 按「我想看什么」倒排的速查索引；手段只有 SQL / DBUG / PFS / trace 四类。变量定义与默认值完整源码见下。
+
+### 观测对象 → 手段 速查
+
+| 我想看 | 手段 | 入口 |
+|---|---|---|
+| **是否发生过 mmap 溢出 / 到过 RAM 阈值** | PFS | `performance_schema.memory_summary_global_by_event_name WHERE event_name LIKE '%temptable%'` 的 `physical_ram` / `physical_disk`；后者非零即历史上到过 `temptable_max_ram` 阈值 |
+| **是否真的换了引擎到 InnoDB** | trace + SQL | optimizer trace `converting_tmp_table_to_ondisk` / `cause: memory_table_size_exceeded`；`Created_tmp_disk_tables` +1；`SHOW PROCESSLIST` 从 `Copying to tmp table` 变 `Copying to tmp table on disk` |
+| **无名 mmap 文件占了多少 tmpdir** | SQL（OS 侧） | `lsof +L1` 查 deleted 文件 + `df -h tmpdir`；`mysql_temptable.*` 在 `ls` 中不可见 |
+| 当前生效的引擎与配额 | SQL | `SHOW VARIABLES LIKE 'internal_tmp_mem_storage_engine'` / `temptable_max_%` / `tmp_table_size` / `max_heap_table_size` |
+| 128 / 135 两条错误路径 | DBUG | 注入 `temptable_allocator_oom` / `temptable_allocator_record_file_full` / `temptable_create_return_full` / `temptable_fetch_from_disk_return_null` |
+
+> ⚠️ 两个盲区：① `Created_tmp_disk_tables` **不统计 mmap**，默认 TempTable 配置下会系统性低估落盘；② `physical_disk` 是内存分配分类名，不是磁盘表计数。
 
 ### 系统变量
 
@@ -2129,9 +2382,26 @@ WHERE EVENT_NAME LIKE 'memory/temptable/%';
 
 ## 参考
 
-**官方文档**
-- *MySQL 8.0 Reference Manual → Internal Temporary Table Use in MySQL*（官方列举了哪些场景会用内部临时表）
-- *MySQL 8.0 Reference Manual → The TempTable Storage Engine*
+**官方文档与 WorkLog**（写进本章的 WL 均已拉取并剖析过）
+
+- *MySQL 8.0 Reference Manual → 10.4.4 Internal Temporary Table Use in MySQL*（`https://dev.mysql.com/doc/refman/8.0/en/internal-temporary-tables.html`）——哪些场景会用内部临时表、存储格式、系统变量、mmap 溢出与 `Created_tmp_disk_tables` 的 known limitation
+- *MySQL 8.0 Reference Manual → 18.3 The MEMORY Storage Engine*（`https://dev.mysql.com/doc/refman/8.0/en/memory-storage-engine.html`）
+- *MySQL 8.0 Reference Manual → 19.5.1.21 Replication and MEMORY Tables*（`https://dev.mysql.com/doc/refman/8.0/en/replication-features-memory.html`）
+- [WL#8117 Compact In-Memory Temporary Tables](https://dev.mysql.com/worklog/task/?id=8117)——TempTable 立项动机、需求清单、"两个旧 size 变量对新引擎无效"的原始说明
+- [WL#11452 Support for BLOBs in temptable engine](https://dev.mysql.com/worklog/task/?id=11452)、[WL#11613 InnoDB: Reclaim disk space occupied by temporary tables online](https://dev.mysql.com/worklog/task/?id=11613)、[WL#14124 Deprecate temptable_use_mmap](https://dev.mysql.com/worklog/task/?id=14124)、WL#14647（8.0.28 单表上限，WL 页不公开、编号由 8.0.28 RN 确认）
+- *Changes in MySQL 8.0.2 / 8.0.26 / 8.0.28*（`https://dev.mysql.com/doc/relnotes/mysql/8.0/en/news-8-0-2.html`、`news-8-0-26.html`、`news-8-0-28.html`）
+
+**Bug 论坛**
+
+- [#102468](https://bugs.mysql.com/bug.php?id=102468)（>255 聚合函数报 ER 1178，8.0.26 修）、[#107700](https://bugs.mysql.com/bug.php?id=107700)（8.0.37 修的 GROUP BY 性能回归）、[#98782](https://bugs.mysql.com/bug.php?id=98782)（Can't repeat，含 Oracle 30 样本复测）
+- Bug#27978968（索引列 UPDATE 可能损坏表，Oracle 内部号）、Bug#29890126（共享块 RAM 记账）、Bug#28598943（不遵守 tmpdir）、Bug#99593 / 内部 #30562964（8.0.21 修）
+
+**内核月报 / 技术文章**
+
+- 阿里内核月报：*[MySQL · 引擎特性 · 临时表改进（weixiang）](http://mysql.taobao.org/monthly/2019/09/01/)*
+- 阿里内核月报：*[MySQL · 引擎特性 · 临时表那些事儿（韩逸）](http://mysql.taobao.org/monthly/2019/04/01/)*
+- 淘宝内核月报 2021/07：[临时表与 TempTable 存储引擎 Allocator](http://mysql.taobao.org/monthly/2021/07/07/)（基于 8.0.25）
+- [MySQL 5.7: InnoDB Intrinsic Tables（Krunal Bauskar）](https://dev.mysql.com/blog-archive/mysql-5-7-innodb-intrinsic-tables/) —— intrinsic 表（关闭锁与 redo）的设计动机
 
 **相关文档**
 - filesort 排序算法见 [`01_filesort.md`](01_filesort.md)
@@ -2139,9 +2409,4 @@ WHERE EVENT_NAME LIKE 'memory/temptable/%';
 - CTE 的共享物化与 `clone_tmp_table` 见 [`03_cte.md`](03_cte.md)
 - semi-join 的 DuplicateWeedout 去重表见 [`../07_optimize/logical/03_semijoin.md`](../07_optimize/logical/03_semijoin.md)
 - 优化期决定临时表（`make_tmp_tables_info`）见 [`../07_optimize/10_plan_refinement.md`](../07_optimize/10_plan_refinement.md)
-
-**社区文章**
-- 阿里内核月报：*[MySQL · 引擎特性 · 临时表改进（weixiang）](http://mysql.taobao.org/monthly/2019/09/01/)*
-- 阿里内核月报：*[MySQL · 引擎特性 · 临时表那些事儿（韩逸）](http://mysql.taobao.org/monthly/2019/04/01/)*
-- [MySQL 5.7: InnoDB Intrinsic Tables（Krunal Bauskar）](https://dev.mysql.com/blog-archive/mysql-5-7-innodb-intrinsic-tables/) —— intrinsic 表（关闭锁与 redo）的设计动机
-- *MySQL 8.0 Reference Manual → [Internal Temporary Table Use in MySQL](https://dev.mysql.com/doc/refman/8.0/en/internal-temporary-tables.html)*
+- 两个引擎各自的实现与横向对照见 [`07_temptable_engine.md`](07_temptable_engine.md)、[`07_memory_engine.md`](07_memory_engine.md)、[`07_engine_comparison.md`](07_engine_comparison.md)

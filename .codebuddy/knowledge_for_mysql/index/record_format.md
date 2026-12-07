@@ -20,7 +20,7 @@
     - [info bits 在索引里的使用](#info-bits-在索引里的使用)
     - [变长长度字节、pack key、前缀 + NULL、虚拟列、多值、降序](#变长长度字节pack-key前缀--null虚拟列多值降序)
   - instant 与索引
-    - [instant ADD/DROP 与索引记录](#instant-adddrop-与索引记录)
+    - [instant 与索引](#instant-与索引)
 - [相关的系统变量/状态变量](#相关的系统变量状态变量)
 - [Misc](#misc)
 - [参考](#参考)

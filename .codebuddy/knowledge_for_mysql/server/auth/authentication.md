@@ -2981,6 +2981,78 @@ static malloc_unordered_map<string, list<unique_ptr<Host_entry>>::iterator>
 static mysql_mutex_t hostname_cache_mutex;
 ```
 
+#### 初始化：`hostname_cache_init()`
+
+`sql/hostname_cache.cc:193-207`——**两个容器 + 一把 mutex，没有别的**：
+
+```cpp
+bool hostname_cache_init(uint size) {
+  hostname_cache_by_ip =
+      new malloc_unordered_map<string, list<unique_ptr<Host_entry>>::iterator>(
+          key_memory_host_cache_hostname);
+  hostname_cache_lru = new list<unique_ptr<Host_entry>>();
+
+  hostname_cache_max_size = size;
+  mysql_mutex_init(key_hash_filo_lock, &hostname_cache_mutex,
+                   MY_MUTEX_INIT_FAST);
+  hostname_cache_mutex_inited = true;
+
+  return false;
+}
+```
+
+调用点在启动路径上（`sql/mysqld.cc:6178`）——紧跟 `table_def_init()`：
+
+```cpp
+  if (table_def_init() || hostname_cache_init(host_cache_size))
+```
+
+/* 【注】★ 两点：① 返回值恒为 `false`（永不失败），所以这里的 `||` 实际只用于短路执行，
+   不是错误检查；② 入参就是 **`host_cache_size` 的当前值**，即容量在启动时一次性定下，
+   之后只能靠 `hostname_cache_resize()` 改。 */
+
+#### 并发：`lock` / `unlock` 带所有权断言
+
+```cpp
+void hostname_cache_lock() {
+  mysql_mutex_assert_not_owner(&hostname_cache_mutex);
+  mysql_mutex_lock(&hostname_cache_mutex);
+}
+void hostname_cache_unlock() {
+  mysql_mutex_assert_owner(&hostname_cache_mutex);
+  mysql_mutex_unlock(&hostname_cache_mutex);
+}
+```
+
+/* 【注】★ 这对薄封装存在的唯一目的就是**让所有权断言有地方放**——
+   `assert_not_owner` / `assert_owner` 在 debug 构建下会抓"重复加锁"与"未持锁就解锁"。
+   release 下它们退化成纯粹的 lock/unlock。 */
+
+#### ★ `skip_name_resolve` 与 `skip-host-cache` 是**两个不同的位**
+
+宏定义（`sql/mysqld.h:114-115`）：
+
+```c
+#define SPECIAL_NO_RESOLVE 64     /* Don't use gethostname */
+#define SPECIAL_NO_HOST_CACHE 512 /* Don't cache hosts */
+```
+
+它们是全局 `specialflag` 的位（`sql/mysqld.cc:1369` `ulong specialflag = 0;`），
+由启动选项置位（`mysqld.cc:10732`、`:10742`）：
+
+```cpp
+      opt_specialflag |= SPECIAL_NO_HOST_CACHE;
+```
+
+```cpp
+        opt_specialflag |= SPECIAL_NO_RESOLVE;
+```
+
+/* 【注】★ 这也解释了前面"两个开关效果完全不同"的根源：**它们是两个独立的 bit**，
+   一个只关反解（`ip_to_hostname` 里 `!(specialflag & SPECIAL_NO_RESOLVE)` 才去做 DNS），
+   另一个关整个 cache（`!(specialflag & SPECIAL_NO_HOST_CACHE)` 才去查/记 entry）。
+   `skip_name_resolve` 对应前者；`host_cache_size=0` 对应后者。 */
+
 封禁判定（`ip_to_hostname()`）：
 
 ```cpp
@@ -3032,6 +3104,55 @@ void hostname_cache_refresh() {
 ```
 
 即：**主机名未通过验证（DNS 反解失败）时，连接错误计数会被清零**——这也是"为什么有时 host 一直没被封"的一个原因。
+
+#### 两个变量的注册原文
+
+`skip_name_resolve`（`sql/sys_vars.cc:3985-3990`）——**READ_ONLY**，只能启动时给：
+
+```c
+static Sys_var_bool Sys_skip_name_resolve(
+    "skip_name_resolve",
+    "Don't resolve hostnames. All hostnames are IP's or 'localhost'.",
+    READ_ONLY GLOBAL_VAR(opt_skip_name_resolve),
+    CMD_LINE(OPT_ARG, OPT_SKIP_RESOLVE), DEFAULT(false));
+```
+
+全局变量本身（`sql/mysqld.cc:1187`，声明在 `sql/mysqld.h:176`）：
+
+```cpp
+bool opt_skip_name_resolve = false;
+```
+
+`host_cache_size`（`sql/sys_vars.cc:6534-6545`）——**可动态改，且带 `ON_UPDATE` 回调**：
+
+```cpp
+static bool fix_host_cache_size(sys_var *, THD *, enum_var_type) {
+  hostname_cache_resize(host_cache_size);
+  return false;
+}
+
+static Sys_var_uint Sys_host_cache_size(
+    "host_cache_size",
+    "How many host names should be cached to avoid resolving.",
+    GLOBAL_VAR(host_cache_size), CMD_LINE(REQUIRED_ARG, OPT_HOST_CACHE_SIZE),
+    VALID_RANGE(0, 65536), DEFAULT(HOST_CACHE_SIZE), BLOCK_SIZE(1),
+    NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(nullptr),
+    ON_UPDATE(fix_host_cache_size));
+```
+
+默认值常量（`sql/sys_vars.cc:158`）：
+
+```cpp
+static constexpr const unsigned HOST_CACHE_SIZE{128};
+```
+
+/* 【注】① ★ `fix_host_cache_size()` 就是前面"改 `host_cache_size` 会顺带清 cache"的
+   **注册处证据**——`ON_UPDATE` 直接调 `hostname_cache_resize()` 全清；
+   ② `VALID_RANGE(0, 65536)` 且 **`0` 合法**——这就是"关掉 host cache"的入口；
+   ③ 注册写的是 `DEFAULT(HOST_CACHE_SIZE)` = **128**，之前说的"启动时算成
+   `128 + max_connections`"是在别处再算一遍覆盖掉（见上文变量表）；
+   ④ `skip_name_resolve` 是 `READ_ONLY` 而 `host_cache_size` 不是——
+   因为前者影响的是"要不要做 DNS"，运行中改会导致已有连接的 host 语义不一致。 */
 
 #### 连接数上限：两处判定
 

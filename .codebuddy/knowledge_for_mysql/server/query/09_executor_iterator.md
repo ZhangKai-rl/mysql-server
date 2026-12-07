@@ -491,7 +491,7 @@ int UnqualifiedCountIterator::Read() {
 
 `get_exact_record_count()` 对每个表调 `ha_records()` 然后**相乘**（笛卡尔积）。
 
-⚠️ **它的适用边界极其苛刻**（判定在 `opt_sum_query()`，必须全部满足）：
+⚠️ **它的适用边界极其苛刻**（判定在 `optimize_aggregated_query()`，必须全部满足）：
 
 - WHERE 必须为**空**（`conds == nullptr`）
 - 不能有关联/随机依赖：`where_tables & (OUTER_REF_TABLE_BIT | RAND_TABLE_BIT)` → 放弃
@@ -577,9 +577,9 @@ int UnqualifiedCountIterator::Read() {
 
 - `JOIN::create_root_access_path_for_join()`：按 `select_count` → `is_table_value_constructor` → `const_tables == primary_tables` 的顺序短路
 - `JOIN::create_access_paths_for_zero_rows()`：由 `send_row_on_empty_set()` 分叉
-- 最终由 `ConnectIterators()` 落到具体迭代器类
+- 最终由 `CreateIteratorFromAccessPath()` 把 AccessPath 落成具体迭代器类
 
-### 2.2 ref 族
+### 2.2 ref 族与 skip scan 族
 
 **RefIterator**（`ref_row_iterators.cc:358`）
 
@@ -645,6 +645,598 @@ if (m_iterator != m_last_iterator_inited) {
 ```
 
 `cond_guard` 是 `NULL IN (...)` 下推产生的标志：出现 NULL 时 ref 不可用，退化全表扫。
+
+#### skip scan 族（`IndexSkipScanIterator` / `GroupIndexSkipScanIterator`）：索引内的"跳组"
+
+两个 `AccessPath`（`INDEX_SKIP_SCAN` / `GROUP_INDEX_SKIP_SCAN`）的执行器，判定条件与代价模型见 [`07_optimize/physical/08_range_optimizer.md`](07_optimize/physical/08_range_optimizer.md) 4.2 / 4.3。共同点：**都要求覆盖索引、都不回表**，都靠一次 `ha_index_read_map(HA_READ_AFTER_KEY)` 定位到下一组，而不是逐行 `ha_index_next` 走到组尾。
+
+**IndexSkipScanIterator**（`index_skip_scan.cc`）—— 三层循环拍平成状态机
+
+源码注释给出的理想形态是三重循环：
+
+```
+for (eq_prefix in eq_prefixes)                  // A 段（可为空）
+  for (distinct_prefix in eq_prefix)            // A+B 段，逐组
+    do subrange scan within distinct prefix     // C 段
+```
+
+`Read()` 一次只返回一行，三层循环的"位置"必须存进成员：`eq_prefixes[i].cur_eq_prefix`（第 i 个 A 列枚举到第几个值）、`seen_first_key` + `is_prefix_valid`（组外 / 组内）、`distinct_prefix`（当前组的 A+B 键值）。`Init()` 只做一次性分配与索引打开：
+
+```cpp
+bool IndexSkipScanIterator::Init(void) {
+  DBUG_TRACE;
+
+  if (distinct_prefix == nullptr) {          // ★ mem_root 上只分配一次，跨多次 Init 复用
+    assert(distinct_prefix_key_parts > 0 && distinct_prefix_len > 0);
+    if (!(distinct_prefix = mem_root->ArrayAlloc<uchar>(distinct_prefix_len))) {
+      table()->file->print_error(HA_ERR_OUT_OF_MEM, MYF(0));
+      return true;
+    }
+
+    if (eq_prefix_len > 0) {
+      eq_prefix = mem_root->ArrayAlloc<uchar>(eq_prefix_len);
+      if (!eq_prefix) {
+        table()->file->print_error(HA_ERR_OUT_OF_MEM, MYF(0));
+        return true;
+      }
+    } else {
+      eq_prefix = nullptr;                   // ★ A 段为空：eq_prefix 不存在，走"全索引枚举"
+    }
+  }
+
+  int result;
+  seen_first_key = false;                    // ★ 每次 Init 都从第一个 eq_prefix 重来
+  /* set keyread to true if all the attributes which are required by
+     the query are present in the index */
+  if (!table()->no_keyread && table()->covering_keys.is_set(index))
+    table()->set_keyread(true);              // 覆盖索引 ⇒ 只读索引页
+  else
+    table()->set_keyread(false);
+
+  MY_BITMAP *const save_read_set = table()->read_set;
+
+  table()->column_bitmaps_set_no_signal(&column_bitmap, table()->write_set);
+  if ((result = table()->file->ha_index_init(index, true))) {
+    table()->file->print_error(result, MYF(0));
+    return true;
+  }
+
+  // Set the first equality prefix.
+  size_t offset = 0;
+  for (uint i = 0; i < eq_prefix_key_parts; i++) {
+    const uchar *key = eq_prefixes[i].eq_key_prefixes[0];   // 每个 A 列的第 0 个枚举值
+    eq_prefixes[i].cur_eq_prefix = 0;
+    uint part_length = (index_info->key_part + i)->store_length;
+    memcpy(eq_prefix + offset, key, part_length);
+    offset += part_length;
+    assert(offset <= eq_prefix_len);
+  }
+
+  table()->column_bitmaps_set_no_signal(save_read_set, table()->write_set);
+  return false;
+}
+```
+
+`column_bitmap` 以 `read_set` 为底、再补上 A+B 段的列（跳组时只比较这些列），Init 期间临时替换 `read_set`，把索引读的列裁到最小。
+
+`Read()` 的骨架是"组外找组 → 组内扫 range"两态：
+
+```cpp
+int IndexSkipScanIterator::Read() {
+  DBUG_TRACE;
+  int result = HA_ERR_END_OF_FILE;
+  int past_eq_prefix = 0;
+  bool is_prefix_valid = seen_first_key;     // ★ 组内/组外状态
+
+  assert(distinct_prefix_len + range_key_len == max_used_key_length);
+
+  MY_BITMAP *const save_read_set = table()->read_set;
+  table()->column_bitmaps_set_no_signal(&column_bitmap, table()->write_set);
+  do {
+    if (!is_prefix_valid) {
+      if (!seen_first_key) {
+        // ① 第一次定位：A 段为空就直接读索引头，否则按 eq_prefix 找"第一个 ≥ 它的键"
+        if (eq_prefix_key_parts == 0) {
+          result = table()->file->ha_index_first(table()->record[0]);
+        } else {
+          result = table()->file->ha_index_read_map(
+              table()->record[0], eq_prefix,
+              make_prev_keypart_map(eq_prefix_key_parts), HA_READ_KEY_OR_NEXT);
+        }
+        seen_first_key = true;
+      } else {
+        // ② 跳组：一次 B+ 树定位跃到"前缀与当前组不同"的第一行
+        result = index_next_different(false /* is_index_scan */, table()->file,
+                                      index_info->key_part, table()->record[0],
+                                      distinct_prefix, distinct_prefix_len,
+                                      distinct_prefix_key_parts);
+      }
+
+      if (result) return HandleError(result);
+
+      // Save the prefix of this group for subsequent calls.
+      key_copy(distinct_prefix, table()->record[0], index_info,
+               distinct_prefix_len);
+
+      // ③ 已经越过当前 A 段的值 ⇒ 这个 A 组合扫完了，进位到下一个 A 组合
+      if (eq_prefix) {
+        past_eq_prefix = key_cmp(index_info->key_part, eq_prefix, eq_prefix_len);
+        assert(past_eq_prefix >= 0);
+
+        // We are past the equality prefix, so get the next prefix.
+        if (past_eq_prefix > 0) {
+          bool has_next = next_eq_prefix();
+          if (has_next) {
+            /*
+              Reset seen_first_key so that we can determine the next distinct
+              prefix.
+            */
+            seen_first_key = false;
+            result = HA_ERR_END_OF_FILE;
+            continue;
+          }
+          return -1;                          // 所有 A 组合枚举完毕
+        }
+      }
+
+      // We should not be doing a skip scan if there is no range predicate.
+      assert(!(range_cond_flag & NO_MIN_RANGE) ||
+             !(range_cond_flag & NO_MAX_RANGE));
+
+      // ④ 拼 start_key：A+B 前缀 + C 段下界
+      if (!(range_cond_flag & NO_MIN_RANGE)) {
+        // If there is a minimum key, append to the distinct prefix.
+        memcpy(min_search_key, distinct_prefix, distinct_prefix_len);
+        memcpy(min_search_key + distinct_prefix_len, min_range_key,
+               range_key_len);
+        start_key.key = min_search_key;
+        start_key.length = max_used_key_length;
+        start_key.keypart_map = make_prev_keypart_map(used_key_parts);
+        start_key.flag = (range_cond_flag & (EQ_RANGE | NULL_RANGE))
+                             ? HA_READ_KEY_EXACT
+                             : (range_cond_flag & NEAR_MIN)
+                                   ? HA_READ_AFTER_KEY
+                                   : HA_READ_KEY_OR_NEXT;
+      } else {
+        // ★ C 段没有下界：start 只到 A+B 前缀为止
+        start_key.key = distinct_prefix;
+        start_key.length = distinct_prefix_len;
+        start_key.keypart_map = make_prev_keypart_map(used_key_parts - 1);
+        start_key.flag = HA_READ_KEY_OR_NEXT;
+      }
+
+      /*
+        It is not obvious what the semantics of HA_READ_BEFORE_KEY,
+        HA_READ_KEY_EXACT and HA_READ_AFTER_KEY are for end_key.
+
+        See handler::set_end_range for details on what they do.
+      */
+      // ⑤ 拼 end_key：A+B 前缀 + C 段上界
+      if (!(range_cond_flag & NO_MAX_RANGE)) {
+        memcpy(max_search_key, distinct_prefix, distinct_prefix_len);
+        memcpy(max_search_key + distinct_prefix_len, max_range_key,
+               range_key_len);
+        end_key.key = max_search_key;
+        end_key.length = max_used_key_length;
+        end_key.keypart_map = make_prev_keypart_map(used_key_parts);
+        //  See comment in quick_range_seq_next for why these flags are set.
+        end_key.flag = (range_cond_flag & NEAR_MAX) ? HA_READ_BEFORE_KEY
+                                                    : HA_READ_AFTER_KEY;
+      } else {
+        end_key.key = distinct_prefix;
+        end_key.length = distinct_prefix_len;
+        end_key.keypart_map = make_prev_keypart_map(used_key_parts - 1);
+        end_key.flag = HA_READ_AFTER_KEY;
+      }
+      is_prefix_valid = true;
+
+      result = table()->file->ha_read_range_first(
+          &start_key, &end_key, range_cond_flag & EQ_RANGE, true /* sorted */);
+      if (result) {
+        int error_code = HandleError(result);
+        if (error_code == -1) {
+          is_prefix_valid = false;            // ★ 本组无行：换下一组，而不是结束
+          continue;
+        }
+        return error_code;
+      }
+    } else {
+      // ⑥ 组内：普通 range 推进，end_key 仍然生效
+      result = table()->file->ha_read_range_next();
+      if (result) {
+        int error_code = HandleError(result);
+        if (error_code == -1) {
+          is_prefix_valid = false;
+          continue;
+        }
+        return error_code;
+      }
+    }
+  } while (!thd()->killed &&
+           (result == HA_ERR_KEY_NOT_FOUND || result == HA_ERR_END_OF_FILE));
+
+  table()->column_bitmaps_set_no_signal(save_read_set, table()->write_set);
+
+  if (result == 0) {
+    return 0;
+  }
+  return HandleError(result);
+}
+```
+
+六个要点：
+
+- **② 的 `index_next_different(false, ...)` 是全部收益所在**：`is_index_scan=false` 走 `ha_index_read_map(record, group_prefix, make_prev_keypart_map(n), HA_READ_AFTER_KEY)`，一次 O(log N) 定位越过整组；置 `true` 才是逐行 `ha_index_next` 的 O(组内行数) 版本。跳组前必须先 `file->set_end_range(nullptr, ...)` 清掉上一组的 `end_key`，否则定位会被旧上界挡住。
+- **`is_index_scan=true` 只有一个来源**：`get_best_group_min_max` 末尾在 `is_agg_distinct && cost_est < best_read_cost` 时把这条 path 标成"顺序索引扫描"（`trace` 里是 `index_scan: true`），代价打 0。含义是"顺序读比逐组跳定位还便宜"（典型是组极小、几乎等于全索引扫），此时 `next_prefix()` 退化成逐行 `ha_index_next` + `key_cmp` 找组边界。
+- **③ 的判据是"当前组前缀 > eq_prefix"**：等于 0 说明还在当前 A 值内；大于 0 说明这个 A 值下已经没有行，该枚举下一个 A 组合了。`next_eq_prefix()` 返回 false 才是"整个 A 段枚举完"。
+- **④⑤ 的 keypart_map 有两套**：C 段有端点时用 `make_prev_keypart_map(used_key_parts)`（A+B+C），无端点时退化成 `make_prev_keypart_map(used_key_parts - 1)`（只有 A+B）。少一位就是"组内任意 C"，这是 `NO_MIN_RANGE` / `NO_MAX_RANGE` 分支存在的唯一原因。
+- **开闭区间全靠 flag**：start_key 上 `HA_READ_KEY_EXACT` = `=` / `IS NULL`，`HA_READ_KEY_OR_NEXT` = `>=`，`HA_READ_AFTER_KEY` = `>`（`NEAR_MIN`）；end_key 没有"闭区间常量"，`HA_READ_AFTER_KEY` 表示含端点（`<=`），`NEAR_MAX` 才换成 `HA_READ_BEFORE_KEY`（`<`）。
+- **⑥ 必须用 `ha_read_range_next()` 而不是 `ha_index_next()`**：end_key 要持续生效，否则会从上一组的 C 上界直接扫进下一组，结果重复。
+- **`HandleError` 返回 -1 只是本组结束**，不是整个扫描结束：把 `is_prefix_valid` 置 false 后 `continue` 回外层换组。这是"range_first 失败不等于 EOF"的迭代器化写法。
+
+**`next_eq_prefix()`** 是"混合进制计数器"：最后一个 A 列先加，溢出则归零并向高位进位，每一列的模是它 `IN` 列表的元素个数。源码用取模实现回绕，保证"进位那一轮"写入的仍是第 0 个元素：
+
+```cpp
+bool IndexSkipScanIterator::next_eq_prefix() {
+  DBUG_TRACE;
+  size_t reverse_offset = 0;                 // 从 key 尾部往前倒着算偏移
+
+  for (uint i = 0; i < eq_prefix_key_parts; i++) {
+    uint part = eq_prefix_key_parts - i - 1; // ★ 从最后一个 A 列开始进位
+    EQPrefix &eqp = eq_prefixes[part];
+    assert(eqp.cur_eq_prefix < eqp.eq_key_prefixes.size());
+    uint part_length = (index_info->key_part + part)->store_length;
+    reverse_offset += part_length;
+
+    ++eqp.cur_eq_prefix;
+    // ★ 取模：溢出成 size 时这里写回的就是第 0 个元素
+    const uchar *key =
+        eqp.eq_key_prefixes[eqp.cur_eq_prefix % eqp.eq_key_prefixes.size()];
+    memcpy(eq_prefix + eq_prefix_len - reverse_offset, key, part_length);
+    if (eqp.cur_eq_prefix == eqp.eq_key_prefixes.size()) {
+      eqp.cur_eq_prefix = 0;
+      if (part == 0) {
+        // This is the last key part.
+        return false;                        // 最高位也溢出 ⇒ 枚举完
+      }
+    } else {
+      break;                                 // 没溢出，进位结束
+    }
+  }
+
+  return true;
+}
+```
+
+**GroupIndexSkipScanIterator**（`group_index_skip_scan.cc`）—— 每组只读端点
+
+`Init()` 有一个值得注意的技巧：先 `ha_index_last()` 读**最后一行**，把它 A 段前缀存进 `last_prefix`。此后每次 `next_prefix()` 只要和它 `key_cmp` 就知道"是不是最后一组"，无需提前数出组数：
+
+```cpp
+bool GroupIndexSkipScanIterator::Init() {
+  empty_record(table());
+  m_seen_eof = false;
+
+  if (group_prefix == nullptr) {
+    // First-time initialization.
+    if (!(last_prefix = mem_root->ArrayAlloc<uchar>(group_prefix_len))) {
+      table()->file->print_error(HA_ERR_OUT_OF_MEM, MYF(0));
+      return true;
+    }
+    /*
+      We may use group_prefix to store keys with all select fields, so allocate
+      enough space for it.
+    */
+    // ★ group_prefix 后面紧接 infix，所以要按 real_prefix_len + min_max_arg_len 分配
+    if (!(group_prefix =
+              mem_root->ArrayAlloc<uchar>(real_prefix_len + min_max_arg_len))) {
+      table()->file->print_error(HA_ERR_OUT_OF_MEM, MYF(0));
+      return true;
+    }
+  }
+
+  seen_first_key = false;
+  table()->set_keyread(true); /* We need only the key attributes */
+  /*
+    Request ordered index access as usage of ::index_last(),
+    ::index_first() within GroupIndexSkipScanIterator depends on it.
+  */
+  if (table()->file->inited) table()->file->ha_index_or_rnd_end();
+  if (int result = table()->file->ha_index_init(index, true); result != 0) {
+    table()->file->print_error(result, MYF(0));
+    return true;
+  }
+
+  cur_prefix_range_idx = 0;
+  last_prefix_range = nullptr;
+
+  if (int result = table()->file->ha_index_last(table()->record[0]);
+      result != 0) {
+    if (result == HA_ERR_END_OF_FILE) {       // 空表：直接 EOF
+      m_seen_eof = true;
+      return false;
+    } else {
+      table()->file->print_error(result, MYF(0));
+      return true;
+    }
+  }
+
+  /* Save the prefix of the last group. */
+  key_copy(last_prefix, table()->record[0], index_info, group_prefix_len);
+  return false;
+}
+```
+
+`Read()` 是"外层找组 + 内层枚举 infix + 取端点"：
+
+```cpp
+int GroupIndexSkipScanIterator::Read() {
+  if (m_seen_eof) {
+    return -1;
+  }
+
+  int result;
+  int is_last_prefix = 0;
+
+  DBUG_TRACE;
+
+  /*
+    Loop until a group is found that satisfies all query conditions or the last
+    group is reached.
+  */
+  do {
+    result = next_prefix();                   // ① 下一组的 A 段前缀，组首行已在 record 里
+    /*
+      Check if this is the last group prefix. Notice that at this point
+      this->record contains the current prefix in record format.
+    */
+    if (!result) {
+      is_last_prefix =
+          key_cmp(index_info->key_part, last_prefix, group_prefix_len);
+      assert(is_last_prefix <= 0);
+    } else {
+      if (result == HA_ERR_KEY_NOT_FOUND) continue;   // 本组不满足前缀条件，换下一组
+      break;
+    }
+
+    // Reset current infix range and min/max function as a new group is
+    // starting.
+    reset_group();
+    // TRUE if at least one group satisfied the prefix and infix condition is
+    // found.
+    bool found_result = false;
+    // Reset MIN/MAX value only for the first infix range.
+    bool reset_min_value = true;
+    bool reset_max_value = true;
+    while (!thd()->killed && !append_next_infix()) {   // ② 枚举 B 段 infix 的笛卡尔积
+      assert(!result || !is_index_access_error(result));
+      if (!min_functions->empty() || !max_functions->empty()) {
+        if (min_max_keypart_asc) {
+          if (!min_functions->empty()) {
+            if (!(result = next_min()))
+              update_min_result(&reset_min_value);
+            else {
+              DBUG_EXECUTE_IF("bug30769515_QUERY_INTERRUPTED",
+                              result = HA_ERR_QUERY_INTERRUPTED;);
+              if (is_index_access_error(result)) {
+                return HandleError(result);
+              }
+              continue;  // Record is not found, no reason to call next_max()
+            }
+          }
+          if (!max_functions->empty()) {
+            if (!(result = next_max()))
+              update_max_result(&reset_max_value);
+            else if (is_index_access_error(result))
+              return HandleError(result);
+          }
+        } else {
+          // Call next_max() first and then next_min() if
+          // MIN/MAX key part is descending.
+          if (!max_functions->empty()) {
+            if (!(result = next_max()))
+              update_max_result(&reset_max_value);
+            else {
+              DBUG_EXECUTE_IF("bug30769515_QUERY_INTERRUPTED",
+                              result = HA_ERR_QUERY_INTERRUPTED;);
+              if (is_index_access_error(result)) return HandleError(result);
+              continue;  // Record is not found, no reason to call next_min()
+            }
+          }
+          if (!min_functions->empty()) {
+            if (!(result = next_min()))
+              update_min_result(&reset_min_value);
+            else if (is_index_access_error(result))
+              return HandleError(result);
+          }
+        }
+        if (!result) found_result = true;
+      // skip scan deduplicate
+      } else if (key_infix_len > 0) {
+        /*
+          If this is just a GROUP BY or DISTINCT without MIN or MAX and there
+          are equality predicates for the key parts after the group, find the
+          first sub-group with the extended prefix. There is no need to iterate
+          through the whole group to accumulate the MIN/MAX and returning just
+          the one distinct record is enough.
+        */
+        // ③ 无 MIN/MAX：命中子组第一条即可返回，不必把整组走完
+        result = table()->file->ha_index_read_map(
+            table()->record[0], group_prefix,
+            make_prev_keypart_map(real_key_parts), HA_READ_KEY_EXACT);
+        // 找到group第一条记录就返回
+        if (result == 0) {
+          return 0;
+        }
+        if (is_index_access_error(result)) {
+          return HandleError(result);
+        }
+      }
+    }
+    if (seen_all_infix_ranges && found_result) return 0;
+  } while (!thd()->killed && !is_index_access_error(result) &&
+           is_last_prefix != 0);
+
+  if (result == 0) {
+    return 0;
+  }
+
+  int error_code = HandleError(result);
+  if (error_code == -1) {
+    m_seen_eof = true;                        // ★ 只有"越过最后一组"才真 EOF
+  }
+  return error_code;
+}
+```
+
+「跳跃」发生在 `next_prefix()`：没有前缀 range 时直接复用同一套 `index_next_different`；有前缀 range 时在多个 `QUICK_RANGE` 之间走，并用"当前 range 的上界 vs 刚读到的行"判断是否该换 range：
+
+```cpp
+int GroupIndexSkipScanIterator::next_prefix() {
+  DBUG_TRACE;
+
+  if (!prefix_ranges->empty()) {
+    // ★ 有 A 段 range：交给 get_next_prefix 在多个 QUICK_RANGE 间推进
+    uchar *cur_prefix = seen_first_key ? group_prefix : nullptr;
+    if (int result =
+            get_next_prefix(group_prefix_len, group_key_parts, cur_prefix)) {
+      return result;
+    }
+    seen_first_key = true;
+  } else {
+    if (!seen_first_key) {
+      int result = table()->file->ha_index_first(table()->record[0]);
+      if (result) return result;
+      seen_first_key = true;
+    } else {
+      /* Load the first key in this group into record. */
+      // ★ 跳组：is_index_scan 成员决定用"逐行 index_next"还是"一次 key 定位"
+      int result = index_next_different(
+          is_index_scan, table()->file, index_info->key_part,
+          table()->record[0], group_prefix, group_prefix_len, group_key_parts);
+      if (result) return result;
+    }
+  }
+
+  /* Save the prefix of this group for subsequent calls. */
+  key_copy(group_prefix, table()->record[0], index_info, group_prefix_len);
+  return 0;
+}
+```
+
+`next_min()` / `next_max()` 里最值得看的是 NULL 与"端点不刷新"的两种短路。MIN 列升序时组首行就是端点值，**不必再调 handler**；只有当组首行该列为 NULL 时才需要前进到第一个非 NULL 行：
+
+```cpp
+int GroupIndexSkipScanIterator::next_min() {
+  int result = 0;
+  DBUG_TRACE;
+
+  /* Find the MIN key using the eventually extended group prefix. */
+  if (!min_max_ranges->empty()) {
+    uchar key_buf[MAX_KEY_LENGTH];
+    key_copy(key_buf, table()->record[0], index_info, max_used_key_length);
+    result = next_min_in_range();             // C 段带 range：在区间内找端点
+    if (result)                               // 找不到就把 record 复原
+      key_restore(table()->record[0], key_buf, index_info, max_used_key_length);
+  } else {
+    /*
+      There is no reason to call handler method if MIN/MAX key part is
+      ascending since  MIN/MAX field points to min value after
+      next_prefix() call.
+    */
+    // ★ 只有"有 infix"或"MIN 列降序"时才需要额外一次定位
+    if (key_infix_len > 0 || !min_max_keypart_asc) {
+      if ((result = table()->file->ha_index_read_map(
+               table()->record[0], group_prefix,
+               make_prev_keypart_map(real_key_parts),
+               min_max_keypart_asc ? HA_READ_KEY_EXACT : HA_READ_PREFIX_LAST)))
+        return result;
+    }
+
+    /*
+      If the min/max argument field is NULL, skip subsequent rows in the same
+      group with NULL in it. Notice that:
+      - if the first row in a group doesn't have a NULL in the field, no row
+        in the same group has (because NULL < any other value),
+      - min_max_arg_part->field->ptr points to some place in
+        'table()->record[0]'.
+    */
+    if (min_max_arg_part && min_max_arg_part->field->is_null()) {
+      uchar key_buf[MAX_KEY_LENGTH];
+
+      /* Find the first subsequent record without NULL in the MIN/MAX field. */
+      key_copy(key_buf, table()->record[0], index_info, max_used_key_length);
+      result = table()->file->ha_index_read_map(
+          table()->record[0], key_buf, make_keypart_map(real_key_parts),
+          min_max_keypart_asc ? HA_READ_AFTER_KEY : HA_READ_BEFORE_KEY);
+      /*
+        Check if the new record belongs to the current group by comparing its
+        prefix with the group's prefix. If it is from the next group, then the
+        whole group has NULLs in the MIN/MAX field, so use the first record in
+        the group as a result.
+      */
+      if (!result) {
+        // ★ 越组 ⇒ 整组都是 NULL，回退到组首行
+        if (key_cmp(index_info->key_part, group_prefix, real_prefix_len))
+          key_restore(table()->record[0], key_buf, index_info, 0);
+      } else if (result == HA_ERR_KEY_NOT_FOUND || result == HA_ERR_END_OF_FILE)
+        result = 0; /* There is a result in any case. */
+    }
+  }
+
+  /*
+    If the MIN attribute is non-nullable, this->record already contains the
+    MIN key in the group, so just return.
+  */
+  return result;
+}
+```
+
+`append_next_infix()` 是 B 段的多位计数器，从最低位（最后一个 infix 列）开始进位，每一位的模是该列 range 的个数：
+
+```cpp
+bool GroupIndexSkipScanIterator::append_next_infix() {
+  if (seen_all_infix_ranges) return true;
+
+  if (key_infix_len > 0) {
+    uchar *key_ptr = group_prefix + group_prefix_len;   // infix 紧接 A 段之后
+    // For each infix keypart, get the participating range for
+    // the next row retrieval. cur_key_infix_position determines
+    // which range needs to be used.
+    for (uint i = 0; i < key_infix_ranges->size(); i++) {
+      QUICK_RANGE *cur_range = nullptr;
+      assert(!(*key_infix_ranges)[i]->empty());
+
+      Quick_ranges *infix_range_array = (*key_infix_ranges)[i];
+      cur_range = infix_range_array->at(cur_infix_range_position[i]);
+      memcpy(key_ptr, cur_range->min_key, cur_range->min_length);
+      key_ptr += cur_range->min_length;
+    }
+
+    // cur_infix_range_position is updated with the next infix range
+    // position.
+    for (int i = key_infix_ranges->size() - 1; i >= 0; i--) {
+      cur_infix_range_position[i]++;
+      if (cur_infix_range_position[i] == (*key_infix_ranges)[i]->size()) {
+        // All the ranges for infix keypart "i" is done
+        cur_infix_range_position[i] = 0;
+        if (i == 0) seen_all_infix_ranges = true;       // 最高位溢出 ⇒ 枚举完
+      } else
+        break;
+    }
+  } else
+    seen_all_infix_ranges = true;
+
+  return false;
+}
+```
+
+四个要点：
+
+- **③ 的 dedup 捷径是有代价的**：`HA_READ_KEY_EXACT` 只取子组第一条，语义上等价于"GROUP BY 已完成"，但要求 `group_prefix` 已经包含 infix；`real_key_parts`（A+B，有时还含 C）与 `group_key_parts`（只有 A）的差别正是"这次查找用几段 key"。
+- **MIN/MAX 的调用顺序不能反**：`min_max_keypart_asc` 为 false 时先 `next_max()`。`next_min`/`next_max` 依赖 `record` 里当前行的位置做 `HA_READ_AFTER_KEY` / `HA_READ_BEFORE_KEY`，顺序反了会拿到错误端点；MIN 找不到时 MAX 必然也找不到（同组内连最小端都没有 ⇒ 组为空），代码用 `continue` 短路掉第二次 B+ 树定位。
+- **`m_seen_eof` 与 `-1` 的区别**：`is_last_prefix == 0` 表示"当前组就是索引最后一行所在的组"，循环条件 `is_last_prefix != 0` 是在说"还没到最后一组"；越过最后一组后 `HandleError` 返回 -1 时才置 `m_seen_eof`，之后任何 `Read()` 直接 -1，不再碰 handler。
+- **每组最多两次树定位**（`next_min` + `next_max`，每个 infix 组合各一次），与 `cost_group_min_max` 里 `num_groups * (tree_traversal + row_evaluate(1))` 的 CPU 估算一一对应；`infix_factor` 在执行期就是这里 `append_next_infix()` 的枚举次数。
 
 ### 2.3 index merge 扫描族（RowIDIntersection / RowIDUnion / IndexMerge）
 
@@ -2451,7 +3043,7 @@ class DeleteRowsIterator final : public RowIterator {
 
 **★ 建树顺序的特殊性——本节唯一"反火山"的地方**
 
-`CreateIteratorForAccessPath()` 在子迭代器**还没创建**时先做全局 setup，然后才展开子节点：
+`CreateIteratorFromAccessPath()` 在子迭代器**还没创建**时先做全局 setup，然后才展开子节点：
 
 ```cpp
 case AccessPath::DELETE_ROWS: {

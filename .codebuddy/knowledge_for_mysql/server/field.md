@@ -2,7 +2,7 @@
 
 > 基于 MySQL 8.0.39 源码，涵盖 `Field` 的**类继承树与类型系统**（子类的功能域划分）、**`store` ↔ `val_*` 双向值协议**（与 `Item` 的对偶）、**在行缓冲里的存储布局**（`ptr` / 长度头 / NULL 位 / `pack_length`）、**字符集与比较排序**（`cmp` / `get_key_image` / `make_sort_key`）、**与 `Item`、`TABLE`、handler、DD 的接缝**，以及**默认值、instant ADD/DROP 与虚拟列**在 Field 层的投影。
 >
-> **边界**：本篇讲"**列**"这个对象的实现（`Field` 那一族）。
+> **边界**：本篇讲"**列**"这个对象的实现（`Field` 那一族）。BLOB/TEXT 的四档宽度、长度上限与截断语义另立专篇，见 [`datatype/blob.md`](datatype/blob.md)。
 
 ## 目录
 

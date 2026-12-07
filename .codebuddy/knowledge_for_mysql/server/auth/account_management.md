@@ -1090,7 +1090,7 @@ int replace_user_table(...) {
 | `generated_random_password_length` | **SESSION** | **20** | `RANDOM PASSWORD` 长度，范围 5..255 |
 | `disconnect_on_expired_password` | GLOBAL, **READ_ONLY** | **true** | 过期且客户端不支持时直接断开（而非 sandbox） |
 | `max_user_connections` | SESSION+GLOBAL | **0** | 单账号**并发**数（不是速率） |
-| `validate_password.*` | GLOBAL | 见[上文](#31--validate_password80-里组件与插件双份源码并存) | 组件变量，卸载后消失 |
+| `validate_password.*` | GLOBAL | 见[上文](#41-validate_password80-里组件与插件双份源码并存) | 组件变量，卸载后消失 |
 
 **状态变量**：`validate_password.dictionary_file_last_parsed` / `validate_password.dictionary_file_words_count`（插件版是下划线命名）。
 

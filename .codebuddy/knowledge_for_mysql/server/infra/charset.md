@@ -181,6 +181,8 @@ struct CHARSET_INFO {
 };
 ```
 
+> ⚠️ 这个成员叫 **`uca`**，不叫 `uca_900`：`strings/ctype-uca.cc` 里 `utf8mb4_0900_*` 的初始化列表那一行写的是 `&my_uca_v900, /* uca_900 */`，只是**历史注释**；8.0.39 全仓没有 `uca_900` 成员，UCA 版本由 `MY_UCA_INFO::version`（`UCA_V400`/`UCA_V520`/`UCA_V900`）表达，代码统一走 `cs->uca`。
+
 `cset` 函数表（`MY_CHARSET_HANDLER`）是"字符学"：`ismbchar`（是否多字节字符头）、`mbcharlen`（这个字符几字节）、`numchars`/`charpos`（字符数↔字节偏移）、`well_formed_len`（合法序列长度，安全截断用）、`mb_wc`/`wc_mb`（与 Unicode 互转）、`ctype`（字符类别）、`caseup`/`casedn`、`numcells`（显示宽度）。
 
 `coll` 函数表（`MY_COLLATION_HANDLER`）是"比较学"：
@@ -803,7 +805,7 @@ inline bool my_charset_same(const CHARSET_INFO *cs1, const CHARSET_INFO *cs2) {
 #define my_isalpha(s, c) (((s)->ctype + 1)[(uchar)(c)] & (_MY_U | _MY_L))
 ```
 
-**两个使用边界**：① 这组宏**只对单字节字符集有意义**——源码注释明确"对 utf8mb3/utf8mb4，只有 < 0x7F 才有意义"（0x80 以上是变长序列的组成部分，单独看无类别意义）；② 字符集若把 0x80-0xFF 全标 `_MY_L`（如 gbk 标记双字节首字节），会让通用单字节逻辑"看似正确"。
+**两个使用边界**：① 这组宏**只对单字节字符集有意义**——源码注释明确"对 utf8mb3/utf8mb4，只有 < 0x7F 才有意义"；② 多字节字符集的高位字节（0x80 以上）并不是清零，而是被**特意标成"字母"**（`_MY_U|_MY_L` = 3），目的是让正则的 `\b` 词边界判定把多字节序列内部的字节当成字母、不误切——详见下面「多字节字符集的 ctype 只对 ASCII 有效」一节的实际取值。
 
 多字节字符的真实类别走 `cset->ctype`（多字节版）：`my_mb_ctype_mb` 先 `mb_wc` 取码点，`wc > 0xFFFF` 直接判类别 0，否则查 `my_uni_ctype[wc >> 8].ctype`（缺失回退 `.pctype`）。
 
@@ -1005,12 +1007,29 @@ bool Field_str::binary() const override { return field_charset == &my_charset_bi
 
 ##### 多字节字符集的 ctype 只对 ASCII 有效
 
-单字节字符集（latin1/gbk/gb18030…）的 ctype 表覆盖 0x00-0xFF 全部 256 个值；但多字节字符集不同：
+单字节字符集（latin1/gb18030…）的 ctype 表覆盖 0x00-0xFF 全部 256 个值；多字节字符集的高位字节则按"保证正则词边界可用"的原则填，而不是清零：
 
-- **utf8mb4**：`ctype` 只有 0x00-0x7F（ASCII）有意义，0x80-0xFF 全为 0（那些字节是多字节序列的组成部分，单独看没有类别意义）
-- **gbk**：把 0x80-0xFF 统统标记为 `_MY_L`（小写字母）——因为它们在 GBK 里是**双字节字符的首字节**，这样处理能让通用的单字节逻辑不至于误判
+- **utf8mb3 / utf8mb4**：`ctype_utf8mb3` 里 0x00-0x7F 是标准 ASCII 类别，**0x80-0xFE 一律填 3（`_MY_U|_MY_L`，即"字母"）、0xFF 填 0**。源码注释给了理由："We consider bytes with code more than 127 as a letter. This guarantees that word boundaries work fine with regular expressions."——续字节 0x80-0xBF 单独看虽是"非法首字节"，但被当字母可避免把多字节字符从中间切断。
+- **gbk**：`ctype_gbk` 里 **0xA1-0xFE 填 3**、**0x80-0xA0 与 0xFF 填 0**（0x81-0xA0 这些合法首字节反而是 0）。可见"gbk 把 0x80-0xFF 全标成小写字母"的流行说法并不准确——值是 3（大小写都是）而非 2，范围也只到 0xA1 起。
 
 多字节字符的真实类别不能靠 `ctype` 表，要走专门的 `my_mb_ctype_mb`：先 `mb_wc` 转成码点，再查 Unicode 属性表 `my_uni_ctype[wc >> 8]`，优先取动态的 `.ctype`、不存在时回退静态的 `.pctype`（且 `wc > 0xFFFF` 直接判为类别 0）。
+
+```cpp
+int my_mb_ctype_mb(const CHARSET_INFO *cs, int *ctype, const uchar *s,
+                   const uchar *e) {
+  my_wc_t wc;
+  int res = cs->cset->mb_wc(cs, &wc, s, e);
+  if (res <= 0 || wc > 0xFFFF)
+    *ctype = 0;                       // ★ 解码失败，或码点超出 BMP：一律"无类别"
+  else
+    *ctype = my_uni_ctype[wc >> 8].ctype
+                 ? my_uni_ctype[wc >> 8].ctype[wc & 0xFF]   // ★ 有针对性覆盖时用动态表
+                 : my_uni_ctype[wc >> 8].pctype;            // ★ 否则用整页共享的静态类别
+  return res;                         // ★ 返回 mb_wc 的字节数/错误码，调用方据此推进指针
+}
+```
+
+注意 `0xFFFF` 这个上界是 `my_uni_ctype` 表的维度决定的（`MY_UNI_CTYPE my_uni_ctype[256]`，每页 256 项），所以**非 BMP 字符在多字节 ctype 路径上没有类别**——这与 UCA 4.0 的 `maxchar` 限制是同一种"表结构决定能力边界"的体现。
 
 ##### 数字解析：`strntoull10rnd`（`cset` 表里常被忽略的一员）
 
@@ -1091,21 +1110,97 @@ return (size_t)(b - b_start);
 
 多字节系的关键在 `mb_wc`（字节序列 → Unicode 码点）与 `well_formed_len`（最长合法前缀长度）：
 
-```c
-// utf8mb3 的 mb_wc 骨架（ctype-utf8.cc）
-static int my_mb_wc_utf8mb3_no_range(my_wc_t *wc, const uchar *s, const uchar *e) {
-  if (s >= e) return MY_CS_TOOSMALL;
+```cpp
+// strings/mb_wc.h —— 8bit/宽字符解码只有这一份实现，靠两个 bool 模板参数特化出 4 个入口
+template <bool RANGE_CHECK, bool SUPPORT_MB4>
+static ALWAYS_INLINE int my_mb_wc_utf8_prototype(my_wc_t *pwc, const uchar *s,
+                                                 const uchar *e) {
+  if (RANGE_CHECK && s >= e) return MY_CS_TOOSMALL;
   uchar c = s[0];
-  if (c < 0x80) { *wc = c; return 1; }          // ASCII 快路径
-  if (c < 0xc2) return MY_CS_ILSEQ;             // 非法首字节
-  if (s + 1 >= e) return MY_CS_TOOSMALL;
-  if (!((s[1] ^ 0x80) < 0x40)) return MY_CS_ILSEQ;  // 续字节必须是 10xxxxxx
-  if (c < 0xe0) { *wc = ((c & 0x1f) << 6) | (s[1] & 0x3f); return 2; }
-  ... // 三字节同样：先验首字节区间、续字节格式，再合成码点
+  if (c < 0x80) {
+    *pwc = c;
+    return 1;                            // ASCII 快路径
+  }
+  if (c < 0xe0) {
+    if (c < 0xc2)  // Resulting code point would be less than 0x80.
+      return MY_CS_ILSEQ;                // ★ 0x80..0xC1 一律非法：挡住超长编码
+    if (RANGE_CHECK && s + 2 > e) return MY_CS_TOOSMALL2;
+    if ((s[1] & 0xc0) != 0x80)  // Next byte must be a continuation byte.
+      return MY_CS_ILSEQ;
+    *pwc = ((my_wc_t)(c & 0x1f) << 6) + (my_wc_t)(s[1] & 0x3f);
+    return 2;
+  }
+
+  if (c < 0xf0) {
+    if (RANGE_CHECK && s + 3 > e) return MY_CS_TOOSMALL3;
+    // Next two bytes must be continuation bytes.
+    uint16 two_bytes;
+    memcpy(&two_bytes, s + 1, sizeof(two_bytes));
+    if ((two_bytes & 0xc0c0) != 0x8080)  // Endianness does not matter.
+      return MY_CS_ILSEQ;                // ★ 一次 memcpy 验两个续字节，省两次分支
+    *pwc = ((my_wc_t)(c & 0x0f) << 12) + ((my_wc_t)(s[1] & 0x3f) << 6) +
+           (my_wc_t)(s[2] & 0x3f);
+    if (*pwc < 0x800) return MY_CS_ILSEQ;                      // 超长编码
+    /*
+      According to RFC 3629, UTF-8 should prohibit characters between
+      U+D800 and U+DFFF, which are reserved for surrogate pairs and do
+      not directly represent characters.
+    */
+    if (*pwc >= 0xd800 && *pwc <= 0xdfff) return MY_CS_ILSEQ;  // ★ 代理区
+    return 3;
+  }
+
+  if (SUPPORT_MB4) {                     // ★ 只有 utf8mb4 走这里
+    if (RANGE_CHECK && s + 4 > e) /* We need 4 characters */
+      return MY_CS_TOOSMALL4;
+    /*
+      This byte must be of the form 11110xxx, and the next three bytes
+      must be continuation bytes.
+    */
+    uint32 four_bytes;
+    memcpy(&four_bytes, s, sizeof(four_bytes));
+#ifdef WORDS_BIGENDIAN
+    if ((four_bytes & 0xf8c0c0c0) != 0xf0808080)
+#else
+    if ((four_bytes & 0xc0c0c0f8) != 0x808080f0)
+#endif
+      return MY_CS_ILSEQ;                // ★ 大小端各一套掩码，规避逐字节比较
+    *pwc = ((my_wc_t)(c & 0x07) << 18) + ((my_wc_t)(s[1] & 0x3f) << 12) +
+           ((my_wc_t)(s[2] & 0x3f) << 6) + (my_wc_t)(s[3] & 0x3f);
+    if (*pwc < 0x10000 || *pwc > 0x10ffff) return MY_CS_ILSEQ;
+    return 4;
+  }
+
+  return MY_CS_ILSEQ;
+}
+
+// 两个对外入口只是模板实参不同的薄包装
+static inline int my_mb_wc_utf8mb3(my_wc_t *pwc, const uchar *s,
+                                   const uchar *e) {
+  return my_mb_wc_utf8_prototype</*RANGE_CHECK=*/true, /*SUPPORT_MB4=*/false>(
+      pwc, s, e);
+}
+static ALWAYS_INLINE int my_mb_wc_utf8mb4(my_wc_t *pwc, const uchar *s,
+                                          const uchar *e) {
+  return my_mb_wc_utf8_prototype</*RANGE_CHECK=*/true, /*SUPPORT_MB4=*/true>(
+      pwc, s, e);
 }
 ```
 
-这个函数是转换链的地基：`my_convert_internal` 逐码点 `mb_wc` → `wc_mb`，`well_formed_len` 保证截断不会切在字符中间。注意三个返回值的语义分工：`MY_CS_TOOSMALL`（字节不够，非错）、`MY_CS_ILSEQ`（非法序列，错）、正常返回字节数——上层靠这个区分"截断等待更多数据"和"数据坏了"。
+同一份模板还派生出"不做范围检查"的变体（`RANGE_CHECK=false`，给 NUL 结尾串用，此时 `e` 传 `nullptr`）以及 `my_mb_wc_utf8mb3_thunk` / `my_mb_wc_utf8mb4_thunk` 这两个 non-inlined 版本——后者专门给 `MY_CHARSET_HANDLER` 当函数指针，并且可以被 `==` 比较来判定"这个 collation 能不能走 `Mb_wc_utf8mb4` functor 的内联快路径"（`my_strnxfrm_uca_900` 就是这么分派的）。
+
+这个函数是转换链的地基：`my_convert_internal` 逐码点 `mb_wc` → `wc_mb`，`well_formed_len` 保证截断不会切在字符中间。返回值的编码方式要分清（`m_ctype.h` 里定义）：**正数** = 成功消费的字节数；**`0`** = `MY_CS_ILSEQ`（非法序列）——`MY_CS_ILUNI` 也是 0，两者共用一个值，因为 `mb_wc` 只会遇到前者、`wc_mb` 只会遇到后者；**`-101` 起的 `MY_CS_TOOSMALL`/`TOOSMALL2/3/4`** = "字节不够，至少还需要 N 个"（非错，调用方只能 `break` 等更多数据）；**`-1` 至 `-100`** = "这是合法序列、但本字符集没有 Unicode 映射"，绝对值就是该序列的字节数——`my_convert_internal` 正是用 `cnvres > MY_CS_TOOSMALL` 把这一类与 TOOSMALL 分开，再 `from += (-cnvres)` 整字符跳过。
+
+上面四个分支正好对应 UTF-8 的四个长度档位，把区间整理成一行话：
+
+| 字节数 | 码点区间 | 首字节 | 续字节数 | 分支 |
+|---|---|---|---|---|
+| 1 | U+0000–U+007F | 0x00–0x7F | 0 | `c < 0x80` |
+| 2 | U+0080–U+07FF | 0xC2–0xDF | 1 | `c < 0xe0`（`c < 0xc2` 判非法） |
+| 3 | U+0800–U+FFFF | 0xE0–0xEF | 2 | `c < 0xf0` |
+| 4 | U+10000–U+10FFFF | 0xF0–0xF4 | 3 | `SUPPORT_MB4` 分支 |
+
+两个区间细节值得留意：2 字节档**下界从 0xC2 开始而不是 0xC0**（0xC0/0xC1 会编码出 U+0080 以下的值，属超长编码）；4 字节档代码里用 `*pwc < 0x10000 || *pwc > 0x10ffff` 收口，等价于首字节只能是 0xF0–0xF4。utf8mb3 与 utf8mb4 的差别就是最后这一行——`SUPPORT_MB4=false` 的实例化在 4 字节处直接 `return MY_CS_ILSEQ`。
 
 ##### 编码侧 `my_wc_mb_utf8mb4`：与解码并不对称
 
@@ -1371,10 +1466,11 @@ coll 函数表的四个大头：
 
 而 NO PAD 的 0900 系列直接把 `strnncollsp` 别名到 `strnncoll`：
 
-```c
-static int my_strnncollsp_uca_900(...) {
-  /* We are a NO PAD collation, so this is identical to strnncoll */
-  return my_strnncoll_uca_900(...);
+```cpp
+static int my_strnncollsp_uca_900(const CHARSET_INFO *cs, const uchar *s,
+                                  size_t slen, const uchar *t, size_t tlen) {
+  // We are a NO PAD collation, so this is identical to strnncoll.
+  return my_strnncoll_uca_900(cs, s, slen, t, tlen, false);   // ★ 唯一区别：is_prefix 传 false
 }
 ```
 
@@ -1604,12 +1700,53 @@ uint my_instr_mb(...) {
 
 **strnxfrm 排序键**——把字符串变成可直接 `memcmp` 的字节流：**16 位大端权重序列，级别间嵌 0x0000 分隔**，PAD SPACE 下末尾补空格权重：
 
-```c
-// my_strnxfrm_uca 骨架
-while (scanner.next() 还有权重) {
-  store16be(dst, weight);   // 大端写：保证 memcmp 顺序 == 权重顺序
+```cpp
+template <class Mb_wc>
+static size_t my_strnxfrm_uca(const CHARSET_INFO *cs, Mb_wc mb_wc, uchar *dst,
+                              size_t dstlen, uint num_codepoints,
+                              const uchar *src, size_t srclen, uint flags) {
+  uchar *d0 = dst;
+  uchar *de = dst + dstlen;
+  int s_res;
+  uca_scanner_any<Mb_wc> scanner(mb_wc, cs, src, srclen);
+
+  while (dst < de && (s_res = scanner.next()) > 0) {
+    *dst++ = s_res >> 8;                    // ★ 大端写：保证 memcmp 顺序 == 权重顺序
+    if (dst < de) *dst++ = s_res & 0xFF;    // ★ 缓冲只剩 1 字节时截断半个权重，宁可丢也不能越界
+  }
+
+  if (dst < de) {
+    /*
+      PAD SPACE behavior.
+
+      We still have space left in the output buffer, which must mean
+      that the scanner is at the end of the last level. Find out
+      how many weights we wrote per level, and add any remaining
+      spaces we need to get us up to the requested total.
+    */
+    assert(num_codepoints >= scanner.get_char_index());
+    num_codepoints -= scanner.get_char_index();   // ★ 已消费的字符数（含零权重字符）
+
+    if (num_codepoints) {
+      uint space_count = std::min<uint>((de - dst) / 2, num_codepoints);
+      s_res = my_space_weight(cs);                // ★ 空格权重按当前 UCA 版本取（4.0 查表 / 900 查页）
+      for (; space_count; space_count--) {
+        dst = store16be(dst, s_res);
+      }
+    }
+  }
+  if ((flags & MY_STRXFRM_PAD_TO_MAXLEN) && dst < de) {
+    s_res = my_space_weight(cs);
+    for (; dst < de;) {
+      *dst++ = s_res >> 8;
+      if (dst < de) *dst++ = s_res & 0xFF;
+    }                                       // ★ filesort 要定长键：把尾巴整段补成空格权重
+  }
+  return dst - d0;
 }
 ```
+
+两个补齐分支的触发条件不同，容易混：第一个 `dst < de` 是**扫描器已走完所有级别**（PAD SPACE 语义要求"短串视作尾部有空格"），补齐量受 `num_codepoints - 已消费字符数` 限制；第二个看 `MY_STRXFRM_PAD_TO_MAXLEN`，是调用方（filesort）要求"把整块缓冲填满到 `dstlen`"，与字符数无关。级分隔符 0x0000 由扫描器返回 `0` 时被 `> 0` 的循环条件直接滤掉——所以这里写出的键是**不带级分隔符**的；900 版 `my_strnxfrm_uca_900_tmpl` 则把 `s_res == 0` 也 `store16be` 出去（它靠 `is_level_separator == (s_res == 0)` 断言两者等价），并且没有空格补齐分支——0900 系列全是 NO PAD，`MY_STRXFRM_PAD_TO_MAXLEN` 时直接 `memset(dst, 0, dst_end - dst)`。
 
 用一个完整例子看排序键怎么拼（UCA 的经典流程，串 "aáA"）：
 
@@ -1642,26 +1779,294 @@ return (max_num_weights + (cs->levels_for_compare - 1)) * sizeof(uint16_t);  // 
 
 **like_range**——LIKE 优化的范围计算。`'abc%'` 的最小键是 'abc' 本身，最大键是"abc 之后所有可能字符的最小值"：
 
-```c
-// my_like_range_mb 骨架（ctype-mb.cc）
-// 逐字符复制普通字节；
-// 遇到 '%'/'_' 时（fill_max_and_min）：
-//   BINSORT 或 NO_PAD → min = 已复制前缀 + 空格
-//   否则 → min 用 min_sort_char 填满、max 用 max_sort_char 填满
+```cpp
+bool my_like_range_mb(const CHARSET_INFO *cs, const char *ptr,
+                      size_t ptr_length, char escape, char w_one, char w_many,
+                      size_t res_length, char *min_str, char *max_str,
+                      size_t *min_length, size_t *max_length) {
+  uint mb_len;
+  const char *end = ptr + ptr_length;
+  char *min_org = min_str;
+  char *min_end = min_str + res_length;
+  char *max_end = max_str + res_length;
+  size_t maxcharlen = res_length / cs->mbmaxlen;   // ★ 上限按"字符数"算，不是字节数
+
+  for (; ptr != end && min_str != min_end && maxcharlen; maxcharlen--) {
+    /* We assume here that escape, w_any, w_namy are one-byte characters */
+    if (*ptr == escape && ptr + 1 != end)
+      ptr++;                                  /* Skip escape */
+    else if (*ptr == w_one || *ptr == w_many) /* '_' and '%' in SQL */
+    {
+    fill_max_and_min:
+      /*
+        For LIKE 'a%', assuming min_sort_char='\0' and max_sort_char='\xff':
+
+        "a" is the smallest possible string for NO PAD.
+        "a\0\0..." is the smallest possible string for PAD SPACE.
+        "a\xff\xff..." is the biggest possible string.
+      */
+      if ((cs->state & MY_CS_BINSORT) || cs->pad_attribute == NO_PAD) {
+        *min_length = static_cast<size_t>(min_str - min_org);   // ★ NO PAD：前缀本身就是最小键
+
+        /*
+          Pad with spaces, because for CHAR searches, our returned min_length
+          is ignored and min_str is put directly into the value to search for.
+        */
+        do {
+          *min_str++ = ' ';                    // ★ CHAR 检索会忽略 min_length，必须补到 res_length
+        } while (min_str != min_end);
+      } else {
+        *min_length = res_length;
+        do {
+          *min_str++ = static_cast<char>(cs->min_sort_char);    // ★ PAD SPACE：用最小字符填满
+        } while (min_str != min_end);
+      }
+
+      *max_length = res_length;
+      pad_max_char(cs, max_str, max_end);      // ★ max 侧一律用 max_sort_char 填满
+      return false;
+    }
+    if ((mb_len = my_ismbchar(cs, ptr, end)) > 1) {
+      if (ptr + mb_len > end || min_str + mb_len > min_end) break;
+      while (mb_len--) *min_str++ = *max_str++ = *ptr++;          // 普通多字节字符：两边同抄
+    } else {
+      /*
+        Special case for collations with contractions.
+        For example, in Chezh, 'ch' is a separate letter
+        which is sorted between 'h' and 'i'.
+        If the pattern 'abc%', 'c' at the end can mean:
+        - letter 'c' itself,
+        - beginning of the contraction 'ch'.
+
+        If we simply return this LIKE range:
+
+         'abc\min\min\min' and 'abc\max\max\max'
+
+        then this query: SELECT * FROM t1 WHERE a LIKE 'abc%'
+        will only find values starting from 'abc[^h]',
+        but won't find values starting from 'abch'.
+
+        We must ignore contraction heads followed by w_one or w_many.
+        ('Contraction head' means any letter which can be the first
+        letter in a contraction)
+
+        For example, for Czech 'abc%', we will return LIKE range,
+        which is equal to LIKE range for 'ab%':
+
+        'ab\min\min\min\min' and 'ab\max\max\max\max'.
+
+      */
+      const char *contraction_flags = nullptr;
+      if (cs->uca) contraction_flags = cs->uca->contraction_flags;
+      if (contraction_flags && ptr + 1 < end &&
+          my_uca_can_be_contraction_head(contraction_flags, (uchar)*ptr)) {
+        /* Ptr[0] is a contraction head. */
+
+        if (ptr[1] == w_one || ptr[1] == w_many) {
+          /* Contraction head followed by a wildcard, quit. */   // ★ 'abc%' 里 c 可能是 'ch' 的头
+          goto fill_max_and_min;
+        }
+
+        /*
+          Some letters can be both contraction heads and contraction tails.
+          For example, in Danish 'aa' is a separate single letter which
+          is sorted after 'z'. So 'a' can be both head and tail.
+
+          If ptr[0]+ptr[1] is a contraction,
+          then put both letters together.
+
+          If ptr[1] can be a contraction part, but ptr[0]+ptr[1]
+          is not a contraction, then we put only ptr[0],
+          and continue with ptr[1] on the next loop.
+        */
+        if (my_uca_can_be_contraction_tail(contraction_flags, (uchar)ptr[1]) &&
+            my_uca_contraction2_weight(cs->uca->contraction_nodes,
+                                       (uchar)ptr[0], ptr[1])) {
+          /* Contraction found */
+          if (maxcharlen == 1 || min_str + 1 >= min_end) {
+            /* Both contraction parts don't fit, quit */
+            goto fill_max_and_min;
+          }
+
+          /* Put contraction head */
+          *min_str++ = *max_str++ = *ptr++;
+          maxcharlen--;
+        }
+      }
+      /* Put contraction tail, or a single character */
+      *min_str++ = *max_str++ = *ptr++;
+    }
+  }
+
+  *min_length = *max_length = (size_t)(min_str - min_org);
+  while (min_str != min_end)
+    *min_str++ = *max_str++ = ' '; /* Because if key compression */   // ★ 模板用完还没走到 '%'：两边都补空格
+  return false;
+}
 ```
+
+这段代码把"LIKE 转 range"的全部坑都写明了：**`BINSORT`/`NO_PAD` 与 PAD SPACE 走两条 min 侧策略**（前者前缀即最小键、后者必须用 `min_sort_char` 填满，否则 `'a'` 与 `'a\x00'` 的区间会漏）；**max 侧永远填 `max_sort_char`**；**`min_length` 在 CHAR 检索里会被忽略**，所以两侧缓冲都必须补满 `res_length`。源码里那两大段关于 Czech 'ch'、Danish 'aa' 的注释，就是下文要讲的 contraction 坑。
 
 这里有个隐蔽的坑（源码注释点名）：**contraction 语言下 'abc%' 的最大键必须扩到 'abc[h]' 之下**——捷克语 'ch' 是一个排序单位，最大键若取 'abc\uffff' 会漏掉 'abch' 开头的串。
 
 **wildcmp**——LIKE 的实际匹配。0900 版是逐码点递归：
 
-```c
-// my_wildcmp_uca_impl 骨架
-// '%' → 递归 my_wildcmp_uca_impl(..., recurse_level+1)
-//      + my_string_stack_guard 栈深度检查
-// '_' → 跳过一个码点
-// escape 字符 → 下一个字符原样比较
-// 等值判定 → my_uca_charcmp（走权重而非字节）
+```cpp
+static int my_wildcmp_uca_impl(const CHARSET_INFO *cs, const char *str,
+                               const char *str_end, const char *wildstr,
+                               const char *wildend, int escape, int w_one,
+                               int w_many, int recurse_level) {
+  if (my_string_stack_guard && my_string_stack_guard(recurse_level)) return -1;  // ★ 栈保护：返回 -1 = "不匹配"
+  while (wildstr != wildend) {
+    int result = -1; /* Not found, using wildcards */
+    auto mb_wc = cs->cset->mb_wc;
+
+    /*
+      Compare the expression and pattern strings character-by-character until
+      we find a '%' (w_many) in the pattern string. Once we do, we break out
+      of the loop and try increasingly large widths for the '%' match,
+      calling ourselves recursively until we find a match. (As an
+      optimization, we test for the character immediately after '%' before we
+      recurse.) This takes exponential time in the worst case.
+
+      Example: Say we are trying to match the pattern 'ab%cd' against the
+      string 'ab..c.cd'. We first match the initial 'ab' against each other,
+      and then see the '%' in the pattern. Since the first character after
+      '%' is 'c', we skip to the first 'c' in the expression string, and try
+      to match 'c.cd' against 'cd' by a recursive call. Since this failed, we
+      scan for the next 'c', and try to match 'cd' against 'cd', which works.
+    */
+    my_wc_t w_wc;
+    while (true) {
+      int mb_len;
+      if ((mb_len = mb_wc(cs, &w_wc, (const uchar *)wildstr,
+                          (const uchar *)wildend)) <= 0)
+        return 1;
+
+      wildstr += mb_len;
+      // If we found '%' (w_many), break out this loop.
+      if (w_wc == (my_wc_t)w_many) {
+        result = 1;
+        break;
+      }
+
+      /*
+        If the character we just read was an escape character, skip it and
+        read the next character instead. This character is used verbatim
+        without checking if it is a wildcard (% or _). However, as a
+        special exception, a lone escape character at the end of a string is
+        treated as itself.
+      */
+      bool escaped = false;
+      if (w_wc == (my_wc_t)escape && wildstr < wildend) {       // ★ 转义只看"下一码点"，不做二次解释
+        if ((mb_len = mb_wc(cs, &w_wc, (const uchar *)wildstr,
+                            (const uchar *)wildend)) <= 0)
+          return 1;
+        wildstr += mb_len;
+        escaped = true;
+      }
+
+      my_wc_t s_wc;
+      if ((mb_len = mb_wc(cs, &s_wc, (const uchar *)str,
+                          (const uchar *)str_end)) <= 0)
+        return 1;
+      str += mb_len;
+
+      // If we found '_' (w_one), skip one character in expression string.
+      if (!escaped && w_wc == (my_wc_t)w_one) {
+        result = 1;                                             // ★ '_' 只推进一个码点
+      } else {
+        if (my_uca_charcmp(cs, s_wc, w_wc)) return 1;           // ★ 等值判定走权重，不走字节
+      }
+      if (wildstr == wildend)
+        return (str != str_end); /* Match if both are at end */
+    }
+
+    if (w_wc == (my_wc_t)w_many) {
+      // Remove any '%' and '_' following w_many in the pattern string.
+      for (;;) {
+        if (wildstr == wildend) {
+          /*
+            The previous w_many (%) was the last character in the pattern
+            string, so we have a match no matter what the rest of the
+            expression string looks like (even empty).
+          */
+          return 0;                                             // ★ 尾部 '%'：必然匹配
+        }
+        int mb_len_wild =
+            mb_wc(cs, &w_wc, (const uchar *)wildstr, (const uchar *)wildend);
+        if (mb_len_wild <= 0) return 1;
+        wildstr += mb_len_wild;
+        if (w_wc == (my_wc_t)w_many) continue;
+
+        if (w_wc == (my_wc_t)w_one) {
+          /*
+            Skip one character in expression string because '_' needs to
+            match one.
+          */
+          my_wc_t s_wc;
+          int mb_len =
+              mb_wc(cs, &s_wc, (const uchar *)str, (const uchar *)str_end);
+          if (mb_len <= 0) return 1;
+          str += mb_len;
+          continue;                                             // ★ '%_' 连写：先吃掉一个字符
+        }
+        break; /* Not a wild character */
+      }
+
+      // No character in the expression string to match w_wc.
+      if (str == str_end) return -1;
+
+      // Skip the escape character ('\') in the pattern if needed.
+      if (w_wc == (my_wc_t)escape && wildstr < wildend) {
+        int mb_len =
+            mb_wc(cs, &w_wc, (const uchar *)wildstr, (const uchar *)wildend);
+        if (mb_len <= 0) return 1;
+        wildstr += mb_len;
+      }
+
+      /*
+        w_wc is now the character following w_many (e.g., if the pattern is
+        "a%c", w_wc is 'c').
+      */
+      while (true) {
+        /*
+          Skip until we find a character in the expression string that is
+          equal to w_wc.
+        */
+        int mb_len = 0;
+        while (str != str_end) {
+          my_wc_t s_wc;
+          if ((mb_len = mb_wc(cs, &s_wc, (const uchar *)str,
+                              (const uchar *)str_end)) <= 0)
+            return 1;
+
+          if (!my_uca_charcmp(cs, s_wc, w_wc)) break;           // ★ 一遍扫描里反复用权重判定
+          str += mb_len;
+        }
+        // No character in the expression string is equal to w_wc.
+        if (str == str_end) return -1;
+        str += mb_len;
+
+        /*
+          The strings match up until the first character after w_many in the
+          pattern string. For the rest part of pattern string and expression
+          string, we recursively call to get wild compare result.
+          Example, wildcmp(..., "abcdefg", "a%de%g", ...), we'll run again on
+          wildcmp(..., "efg", "e%g", ...).
+        */
+        result = my_wildcmp_uca_impl(cs, str, str_end, wildstr, wildend, escape,
+                                     w_one, w_many, recurse_level + 1);   // ★ 回溯点
+
+        if (result <= 0) return result;
+      }
+    }
+  }
+  return (str != str_end ? 1 : 0);
+}
 ```
+
+这段是**带记忆化缺失的朴素回溯**：`%` 之后每遇到一个"与后继字符相等"的位置就递归一次，失败再往后找下一个候选（`result <= 0` 才返回，`>0` 继续循环）。源码注释自己承认"worst case 指数级"，所以才有 `my_string_stack_guard`；而 `wildcmp` 走的是 `mb_wc` 逐码点 + `my_uca_charcmp` 权重比较，**全程不生成排序键**——与 `like_range` 的"转 range 交给索引"是完全两条路（range 转不出来时优化器才退回 `wildcmp` 逐行匹配）。
 
 > **栈保护的语义要精确**：`my_string_stack_guard` 超限时返回的是 **-1（"不匹配"）**，不是报错、也不是崩溃——即它是一个**静默的正确性降级**。这一点在评估"多 `%` 的病态模式"风险时很关键：查询不会失败，但会**漏掉结果**。
 >
@@ -1809,7 +2214,7 @@ struct MY_UCA_INFO {
 > ⚠️ **不存在 `MY_UCA_LEVELS`**——分级语义靠 `CHARSET_INFO::levels_for_compare`（`uchar`，1..4）+ `uca_scanner_900<..., LEVELS_FOR_COMPARE>` **模板参数**。
 > ⚠️ **不存在 `my_uca_get_weight()`** —— 查权重地址的真名是 `my_char_weight_addr()`（4.0）/ `my_char_weight_addr_900()`。
 > ⚠️ **不存在 `my_uca_scanner_any()` / `my_uca_scanner_next()`** —— 扫描器是**类**（基类 `my_uca_scanner` + 模板 `uca_scanner_any<Mb_wc>` / `uca_scanner_900<Mb_wc, LEVELS>`），推进方法是成员 `next()`。
-> ⚠️ **`my_uca_v900` 不在 `ctype-uca.cc`** —— 在 `strings/uca900_data.h:270943`（`my_uca_v400`/`my_uca_v520` 才在 `ctype-uca.cc`）。
+> ⚠️ **`my_uca_v900` 不在 `ctype-uca.cc`** —— 在 `strings/uca900_data.h`（`my_uca_v400`/`my_uca_v520` 才在 `ctype-uca.cc`）。
 
 ```cpp
 /* 两版寻址的对照（ctype-uca.cc:1852） */
@@ -1968,29 +2373,71 @@ inline int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::more_weight() {
 
 #### 扫描器：逐级比较的核心
 
-```c
-// my_strnncoll_uca 核心骨架（旧版单级，逻辑与 900 分级版同构）
-for (uint current_lv = 0; current_lv < LEVELS_FOR_COMPARE; ++current_lv) {
-  do {
-    s_res = sscanner.next();
-    t_res = tscanner.next();
-  } while (s_res == t_res && s_res >= 0 &&
-           sscanner.get_weight_level() == current_lv &&
-           tscanner.get_weight_level() == current_lv);
-  if (sscanner.get_weight_level() == tscanner.get_weight_level()) {
-    if (s_res == t_res && s_res >= 0) continue;  // 本级相等，进下一级
-    break;                                       // 本级分出大小
+```cpp
+template <class Scanner, int LEVELS_FOR_COMPARE, class Mb_wc>
+static int my_strnncoll_uca(const CHARSET_INFO *cs, const Mb_wc mb_wc,
+                            const uchar *s, size_t slen, const uchar *t,
+                            size_t tlen, bool t_is_prefix) {
+  Scanner sscanner(mb_wc, cs, s, slen);
+  Scanner tscanner(mb_wc, cs, t, tlen);
+  int s_res = 0;
+  int t_res = 0;
+
+  /*
+    We compare 2 strings in same level first. If only string A's scanner
+    has gone to next level, which means another string, B's weight of
+    current level is longer than A's. We'll compare B's remaining weights
+    with space.
+  */
+  for (uint current_lv = 0; current_lv < LEVELS_FOR_COMPARE; ++current_lv) {
+    /* Run the scanners until one of them runs out of current lv */
+    do {
+      s_res = sscanner.next();
+      t_res = tscanner.next();
+    } while (s_res == t_res && s_res >= 0 &&
+             sscanner.get_weight_level() == current_lv &&
+             tscanner.get_weight_level() == current_lv);   // ★ 同级内逐个权重比
+
+    /*
+      Two scanners run to next level at same time, or we found a difference,
+      or we found an error.
+    */
+    if (sscanner.get_weight_level() == tscanner.get_weight_level()) {
+      if (s_res == t_res && s_res >= 0) continue;   // ★ 本级打平：进下一级
+      break;  // Error or inequality found, end.
+    }
+
+    if (tscanner.get_weight_level() > current_lv) {
+      // t ran out of weights on this level, and s didn't.
+      if (t_is_prefix) {
+        // Consume the rest of the weights from s.
+        do {
+          s_res = sscanner.next();
+        } while (s_res >= 0 && sscanner.get_weight_level() == current_lv);
+
+        if (s_res < 0) break;  // Error found, end.
+
+        // s is now also on the next level. Continue comparison.
+        continue;                                 // ★ 前缀匹配：吃掉 s 的剩余
+      } else {
+        // s is longer than t (and t_prefix isn't set).
+        return 1;
+      }
+    }
+
+    if (sscanner.get_weight_level() > current_lv) {
+      // s ran out of weights on this level, and t didn't.
+      return -1;
+    }
+
+    break;
   }
-  if (tscanner.get_weight_level() > current_lv) {
-    // t 在本级没有权重了（较短）：s 剩余权重全是"多出来的"
-    if (t_is_prefix) continue;  // 前缀匹配场景：吃掉 s 的剩余
-    return 1;                   // 否则 s > t
-  }
-  if (sscanner.get_weight_level() > current_lv) return -1;
-  break;
+
+  return (s_res - t_res);
 }
-return (s_res - t_res);
 ```
+
+注意模板参数有三个而函数形参只用了两个：`Scanner` 是扫描器类型（`uca_scanner_any<Mb_wc>` 或 `uca_scanner_900<Mb_wc, N>`），`LEVELS_FOR_COMPARE` 是**编译期**级数，`Mb_wc` 是解码 functor。`my_strnncoll_uca_900` 里那个按 `cs->levels_for_compare` 的 `switch` 就是为把级数变成模板实参——**比较循环里没有一处运行期级数判断**，这是 900 系列能同时支持 1~4 级又不付分支代价的原因。
 
 逐段解释：
 
@@ -2000,32 +2447,141 @@ return (s_res - t_res);
 
 `uca_scanner_900::next()` 是扫描器的核心：
 
-```c
-// 骨架（含多个定制分支）
-int next() {
-  my_wc_t wc;
-  int res = m_mb_wc(&wc, ...);          // 取下一个码点
-  if (res < 0) return res;              // 出错/耗尽
+`uca_scanner_900::next()` 是扫描器的核心。它本身只是"取一个权重 + 事后加工"的薄壳，真正的多字节/contraction/implicit 逻辑在 `next_raw()`：
 
-  if (my_uca_have_contractions) {
-    if (my_uca_can_be_contraction_tail(m_wc2)) {  // 检查"前一字符+当前字符"组合
-      const MY_CONTRACTION *c = previous_context_find(m_wc2, wc);  // ja 专用
-      if (c) { ...应用 c 的权重，返回... }
-    }
-    const MY_CONTRACTION *c = contraction_find(wc, &chars_skipped);  // 头字 trie
-    if (c) { ...应用 c 的权重，跳过 chars_skipped 个字符，返回... }
+```cpp
+template <class Mb_wc, int LEVELS_FOR_COMPARE>
+ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next() {
+  int res = next_raw();
+  Coll_param *param = cs->coll_param;
+  if (res > 0 && param) {
+    /* Reorder weight change only on primary level. */
+    if (param->reorder_param && weight_lv == 0) res = apply_reorder_param(res); // ★ 只改 primary
+    if (param->case_first != CASE_FIRST_OFF) res = apply_case_first(res);       // ★ 只改 tertiary
   }
+  return res;
+}                                    // ★★ 只加工 >0：级分隔符 0 与结束 -1 原样透传
 
-  if (wc 未赋权) return next_implicit(wc);  // implicit weight
+template <class Mb_wc, int LEVELS_FOR_COMPARE>
+inline int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::more_weight() {
+  /*
+    Check if the weights for the previous code point have been
+    already fully scanned. If no, return the first non-zero
+    weight.
+  */
 
-  page = wc >> 8;
-  wpage = uca->weights[page];              // 页指针表
-  wbeg = UCA900_WEIGHT_ADDR(wpage, weight_lv, wc & 0xFF);
-  // 跳过 0 权重（ignorable），同一字符有多个 CE 时按 stride 3*256 步进
-  ...
-  return *wbeg;
+  while (num_of_ce_left != 0 && *wbeg == 0) {   // ★ 跳过同一字符内权重为 0 的 CE（ignorable）
+    wbeg += wbeg_stride;
+    --num_of_ce_left;
+  }
+  if (num_of_ce_left != 0) {
+    uint16 rtn = *wbeg;
+    wbeg += wbeg_stride;
+    --num_of_ce_left;
+    return rtn; /* return the next weight from expansion     */   // ★ expansion：β 拆成 ss 的第二、三个 CE 由此吐出
+  }
+  return -1;
+}
+
+// Generic version that can handle any number of levels.
+template <class Mb_wc, int LEVELS_FOR_COMPARE>
+ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next_raw() {
+  int remain_weight = more_weight();
+  if (remain_weight >= 0) return remain_weight;   // ★ 先把上一个字符没吐完的 CE 吐干净
+
+  do {
+    my_wc_t wc = 0;
+
+    /* Get next code point */
+    int mblen = mb_wc(&wc, sbeg, send);
+    if (mblen <= 0) {
+      if (LEVELS_FOR_COMPARE == 1) {
+        ++weight_lv;
+        return -1;                                  // ★ 单级 collation：到此为止
+      }
+
+      if (++weight_lv < LEVELS_FOR_COMPARE) {
+        if (LEVELS_FOR_COMPARE == 4 && cs->coll_param == &ja_coll_param) {
+          // Return directly if we don't have quaternary weight.
+          if (weight_lv == 3 && !has_quaternary_weight) return -1;   // ★ 日文：无假名则跳过第四级
+        }
+        /*
+          Restart scanning from the beginning of the string, and add
+          a level separator.
+        */
+        sbeg = sbeg_dup;                            // ★★ 回拨到串首重扫下一级
+        return 0;                                   // ★★ 级分隔符
+      }
+
+      // If we don't have any more levels left, we're done.
+      return -1;
+    }
+
+    sbeg += mblen;
+    assert(wc <= uca->maxchar);  // mb_wc() has already checked this.
+
+    if (my_uca_have_contractions(uca)) {
+      const uint16 *cweight;
+      /*
+        If we have scanned a code point which can have previous context,
+        and there were some more code points already before,
+        then verify that {prev_char, wc} together form
+        a real previous context pair.
+        Note, we support only 2-character long sequences with previous
+        context at the moment. CLDR does not have longer sequences.
+        CLDR doesn't have previous context rule whose first character is
+        0x0000, so the initial value (0) of prev_char won't break the logic.
+      */
+      if (my_uca_can_be_previous_context_tail(uca->contraction_flags, wc) &&
+          my_uca_can_be_previous_context_head(uca->contraction_flags,
+                                              prev_char) &&
+          (cweight = previous_context_find(prev_char, wc))) {
+        // For Japanese kana-sensitive collation.
+        if (LEVELS_FOR_COMPARE == 4 && cs->coll_param == &ja_coll_param) {
+          int quat_wt = handle_ja_contraction_quat_wt();
+          prev_char = 0;
+          if (quat_wt > 0) return quat_wt;
+        }
+        prev_char = 0; /* Clear for the next code point */
+        return *cweight;                            // ★ 第 1 层：上文成对（ja 只用这一层）
+      } else if (my_uca_can_be_contraction_head(uca->contraction_flags, wc)) {
+        /* Check if wc starts a contraction */
+        size_t chars_skipped;  // Ignored.
+        if ((cweight = contraction_find(wc, &chars_skipped))) return *cweight; // ★ 第 2 层：头字 trie
+      }
+      prev_char = wc;
+    }
+
+    // For Japanese kana-sensitive collation.
+    if (LEVELS_FOR_COMPARE == 4 && cs->coll_param == &ja_coll_param) {
+      int quat_wt = handle_ja_common_quat_wt(wc);
+      if (quat_wt == -1)
+        continue;                                   // ★ 该字符不参与第四级
+      else if (quat_wt)
+        return quat_wt;
+    }
+    /* Process single code point */
+    uint page = wc >> 8;
+    uint code = wc & 0xFF;
+
+    /* If weight page for wc does not exist, then calculate algorithmically */
+    const uint16 *wpage = uca->weights[page];
+    if (!wpage) return next_implicit(wc);           // ★ 第 3 层：页不存在 → implicit weight
+
+    /* Calculate pointer to wc's weight, using page and offset */
+    wbeg = UCA900_WEIGHT_ADDR(wpage, weight_lv, code);   // ★ 第 4 层：页内按 (level, code) 定位
+    wbeg_stride = UCA900_DISTANCE_BETWEEN_WEIGHTS;
+    num_of_ce_left = UCA900_NUM_OF_CE(wpage, code);
+  } while (!wbeg[0]); /* Skip ignorable code points */   // ★ 整个字符的该级权重为 0 → 换下一个字符
+
+  uint16 rtn = *wbeg;
+  wbeg += wbeg_stride;
+  --num_of_ce_left;
+  return rtn;
 }
 ```
+
+三个细节值得单看：**① `chars_skipped` 是"未使用"参数**——`contraction_find` 内部已经把 `sbeg` 推到 contraction 之后的字符，调用方不需要再跳，参数留着是为了调试/以后扩展；**② "页不存在"是隐式权重的唯一触发条件**，不是"查表得到 0"——`uca->weights[page] == nullptr` 表示这一页 256 个码点整页没有数据（UCA900 数据文件只存用到的页），与"该字符可忽略"是两件事；**③ `do-while(!wbeg[0])` 的形状**说明"可忽略字符"的判定发生在**取到页指针之后、返回之前**，所以一个可忽略字符不会打断 contraction 的 `prev_char` 记录。
 
 四层决策链：**previous-context contraction（ja）→ 头字 contraction → implicit weight → 常规页查表**。contraction 用 `contraction_flags[ch & 0x1000]` 位图快速排除"不可能构成 contraction 的字符"（HEAD/TAIL/MID 位），命中才走 trie 下钻——**位图是热路径上的第一道筛子**。
 
@@ -2160,15 +2716,60 @@ if (cs->tailoring || cs->mbminlen != 1 || cs->coll_param) {
 
 #### implicit weight：DUCET 没覆盖的码点
 
-```c
-// next_implicit 骨架
-page = ch >> 15;
-implicit[3] = (ch & 0x7FFF) | 0x8000;
-if (CJK 扩展区) page += 0xFB80;
-else if (U+4E00..U+9FD5 / U+FA0E..) page += 0xFB40;   // CJK 统一表意
-else page += 0xFBC0;
-implicit[0]=page; implicit[1]=0x0020; implicit[2]=0x0002;
+```cpp
+template <class Mb_wc, int LEVELS_FOR_COMPARE>
+ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next_implicit(
+    my_wc_t ch) {
+  my_wc_t hangul_jamo[HANGUL_JAMO_MAX_LENGTH];
+  int jamo_cnt;
+  if ((jamo_cnt = my_decompose_hangul_syllable(ch, hangul_jamo))) {
+    my_put_jamo_weights(hangul_jamo, jamo_cnt);   // ★ 韩文音节：先分解成 Jamo 再按 Jamo 派权重
+    num_of_ce_left = jamo_cnt - 1;
+    wbeg = implicit + MY_UCA_900_CE_SIZE + weight_lv;
+    wbeg_stride = MY_UCA_900_CE_SIZE;
+    return *(implicit + weight_lv);
+  }
+
+  /*
+    We give the Chinese collation different leading primary weight to make
+    sure there are enough single weight values to be assigned to character
+    groups like Latin, Cyrillic, etc.
+  */
+  uint page;
+  if (ch >= 0x17000 && ch <= 0x18AFF)  // Tangut character
+  {
+    page = 0xFB00;
+    implicit[3] = (ch - 0x17000) | 0x8000;        // ★ 西夏文单独一段基值
+  } else {
+    page = ch >> 15;                              // ★ 码点高位决定页内偏移区段
+    implicit[3] = (ch & 0x7FFF) | 0x8000;
+    if ((ch >= 0x3400 && ch <= 0x4DB5) || (ch >= 0x20000 && ch <= 0x2A6D6) ||
+        (ch >= 0x2A700 && ch <= 0x2B734) || (ch >= 0x2B740 && ch <= 0x2B81D) ||
+        (ch >= 0x2B820 && ch <= 0x2CEA1)) {
+      page += 0xFB80;                             // ★ CJK 扩展 A~E
+    } else if ((ch >= 0x4E00 && ch <= 0x9FD5) || (ch >= 0xFA0E && ch <= 0xFA29))
+      page += 0xFB40;                             // ★ CJK 统一表意
+    else
+      page += 0xFBC0;
+  }
+  if (cs->coll_param == &zh_coll_param) {
+    page = change_zh_implicit(page);              // ★ zh：把 0xFBxx 压到 0xBDCx/0xF62x，消除权重空洞
+  }
+  implicit[0] = page;                             // primary
+  implicit[1] = 0x0020;                           // secondary（固定）
+  implicit[2] = 0x0002;                           // tertiary（固定）
+  // implicit[3] is set above.
+  implicit[4] = 0;
+  implicit[5] = 0;
+  num_of_ce_left = 1;
+  wbeg = implicit + MY_UCA_900_CE_SIZE + weight_lv;
+  wbeg_stride = MY_UCA_900_CE_SIZE;
+
+  return *(implicit + weight_lv);
+}
 ```
+
+`implicit` 是扫描器上一块 **10 个 uint16 的成员缓冲**：前 9 个按 `MY_UCA_900_CE_SIZE = 3` 划成 3 块 CE（正好够 Hangul 分解出的 3 个 Jamo），最后 `implicit[9]` 存 Jamo 个数；`my_put_jamo_weights` 逐 Jamo 往这 3 块里填三级权重。所以 `implicit + weight_lv` 直接取"第一个 CE 的第 `weight_lv` 级"，`wbeg = implicit + MY_UCA_900_CE_SIZE + weight_lv` 指向第二块——**没有按级拆表**。`num_of_ce_left = 1` 表示后面的 `more_weight()` 不会再吐东西（Hangul 那条分支才会设成 `jamo_cnt - 1`）。
 
 规则来自 TR10 7.1.3：未赋权码点按"码点自身"派发权重——primary=按码点区间偏移的页值、secondary=0x0020、tertiary=0x0002。效果是**所有未收录字符自动按码点排序**，新 Unicode 字符不需要等 MySQL 升级权重表就能有确定序。zh 定制经 `change_zh_implicit` 把 0xFBxx 区间压缩到 0xBDCx/0xF62x，**消除权重空洞**——否则 zh 拼音序里未收录汉字的权重会插不进已排好的表意文字序列。
 
@@ -2207,50 +2808,7 @@ else                                        base = 0xFBC0;
 
 即**官方文档描述的是 UCA 4.0 时代的旧上界**；900 实现已随 Unicode 版本把上界推进到 `0x9FD5`（Unicode 9.0 的 CJK 统一表意文字扩展到了 U+9FD5）。这类"文档滞后于源码"在字符集模块并不罕见——**涉及精确区间/版本细节时，以源码为准**。
 
-**★ `next_implicit()` 两版完整源码**：
-
-```cpp
-/* strings/ctype-uca.cc:1175 —— 900 版（含 Tangut 与谚文音节分解） */
-template <class Mb_wc, int LEVELS_FOR_COMPARE>
-ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next_implicit(my_wc_t ch) {
-  my_wc_t hangul_jamo[HANGUL_JAMO_MAX_LENGTH];
-  int jamo_cnt;
-  if ((jamo_cnt = my_decompose_hangul_syllable(ch, hangul_jamo))) {
-    my_put_jamo_weights(hangul_jamo, jamo_cnt);      /* ★★ 谚文音节：算法分解成 2~3 个 jamo */
-    num_of_ce_left = jamo_cnt - 1;
-    wbeg = implicit + MY_UCA_900_CE_SIZE + weight_lv;
-    wbeg_stride = MY_UCA_900_CE_SIZE;
-    return *(implicit + weight_lv);
-  }
-
-  uint page;
-  if (ch >= 0x17000 && ch <= 0x18AFF) {              /* ★ Tangut（西夏文）特例 */
-    page = 0xFB00;
-    implicit[3] = (ch - 0x17000) | 0x8000;
-  } else {
-    page = ch >> 15;
-    implicit[3] = (ch & 0x7FFF) | 0x8000;            /* ★ BBBB = (CP & 0x7FFF) | 0x8000 */
-    if ((ch >= 0x3400 && ch <= 0x4DB5) || (ch >= 0x20000 && ch <= 0x2A6D6) ||
-        (ch >= 0x2A700 && ch <= 0x2B734) || (ch >= 0x2B740 && ch <= 0x2B81D) ||
-        (ch >= 0x2B820 && ch <= 0x2CEA1))
-      page += 0xFB80;                                /* CJK 扩展 B~F */
-    else if ((ch >= 0x4E00 && ch <= 0x9FD5) || (ch >= 0xFA0E && ch <= 0xFA29))
-      page += 0xFB40;                                /* ★ CJK 基本区 + 兼容表意文字（上界 0x9FD5） */
-    else
-      page += 0xFBC0;                                /* 其它未分配码点 */
-  }
-  if (cs->coll_param == &zh_coll_param) page = change_zh_implicit(page);
-
-  implicit[0] = page;      /* primary   */
-  implicit[1] = 0x0020;    /* secondary */
-  implicit[2] = 0x0002;    /* tertiary  */
-  implicit[4] = 0; implicit[5] = 0;
-  num_of_ce_left = 1;
-  wbeg = implicit + MY_UCA_900_CE_SIZE + weight_lv;
-  wbeg_stride = MY_UCA_900_CE_SIZE;
-  return *(implicit + weight_lv);
-}
-```
+**★ `next_implicit()` 两版完整源码**（900 版见本节开头，这里给出 4.0/5.2 版）：
 
 ```cpp
 /* strings/ctype-uca.cc:1259 —— 4.0/5.2 版（只有 primary，无谚文分解） */
@@ -2315,30 +2873,82 @@ class my_uca_scanner {          /* 抽象基类，不直接实例化 */
 /* 4.0/5.2：串结束 → 直接进下一级，不重启、不返回级分隔符 */
 template <class Mb_wc>
 ALWAYS_INLINE int uca_scanner_any<Mb_wc>::next() {
-  if (wbeg[0]) return *wbeg++;              /* ★ 还有 expansion 权重 */
+  /*
+    Check if the weights for the previous code point have been
+    already fully scanned. If yes, then get the next code point and
+    initialize wbeg and wlength to its weight string.
+  */
+
+  if (wbeg[0])      /* More weights left from the previous step: */
+    return *wbeg++; /* return the next weight from expansion     */   // ★ expansion 的后续 CE
+
   do {
+    my_wc_t wc = 0;
+
+    /* Get next code point */
     int mblen = mb_wc(&wc, sbeg, send);
-    if (mblen <= 0) { ++weight_lv; return -1; }   /* ★★ 不重启 */
-    sbeg += mblen; char_index++;
-    if (wc > uca->maxchar) { wbeg = nochar; wbeg_stride = 0; return 0xFFFD; }
-    ... contraction / previous-context ...
+    if (mblen <= 0) {
+      ++weight_lv;
+      return -1;                       // ★★ 4.0 的级切换：只加级数，不重启、不发级分隔符
+    }
+
+    sbeg += mblen;
+    char_index++;
+    if (wc > uca->maxchar) {
+      /* Return 0xFFFD as weight for all characters outside BMP */
+      wbeg = nochar;
+      wbeg_stride = 0;
+      return 0xFFFD;                   // ★★ 非 BMP 全部同权重
+    }
+
+    if (my_uca_have_contractions(uca)) {
+      const uint16 *cweight;
+      /*
+        If we have scanned a code point which can have previous context,
+        and there were some more code point already before,
+        then verify that {prev_char, wc} together form
+        a real previous context pair.
+        Note, we support only 2-character long sequences with previous
+        context at the moment. CLDR does not have longer sequences.
+      */
+      if (my_uca_can_be_previous_context_tail(uca->contraction_flags, wc) &&
+          wbeg != nochar && /* if not the very first character */
+          my_uca_can_be_previous_context_head(uca->contraction_flags,
+                                              prev_char) &&
+          (cweight = previous_context_find(prev_char, wc))) {
+        prev_char = 0; /* Clear for the next character */
+        return *cweight;
+      } else if (my_uca_can_be_contraction_head(uca->contraction_flags, wc)) {
+        /* Check if wc starts a contraction */
+        size_t chars_skipped;
+        if ((cweight = contraction_find(wc, &chars_skipped))) {
+          char_index += chars_skipped;  // ★ 4.0 里 chars_skipped 还被用来数"跳过了几个字符"
+          return *cweight;
+        }
+      }
+      prev_char = wc;
+    }
+
+    /* Process single code point */
+    uint page = wc >> 8;
+    uint code = wc & 0xFF;
+
+    /* If weight page for wc does not exist, then calculate algorithmically */
     const uint16 *wpage = uca->weights[page];
     if (!wpage) return next_implicit(wc);
+
+    /* Calculate pointer to wc's weight, using page and offset */
     wbeg = wpage + code * uca->lengths[page];
     wbeg_stride = UCA900_DISTANCE_BETWEEN_WEIGHTS;
-  } while (!wbeg[0]);
+  } while (!wbeg[0]); /* Skip ignorable code points */
+
   return *wbeg++;
 }
 ```
 
 ```cpp
-/* 900：串结束 → 返回 0 作级分隔符，并把 sbeg 拨回起点重扫下一级 */
-template <class Mb_wc, int LEVELS_FOR_COMPARE>
-ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next_raw() {
-  int remain_weight = more_weight();
-  if (remain_weight >= 0) return remain_weight;
-  do {
-    int mblen = mb_wc(&wc, sbeg, send);
+/* 900：串结束 → 返回 0 作级分隔符，并把 sbeg 拨回起点重扫下一级
+   （完整实现见前文「扫描器：逐级比较的核心」的 next_raw()，这里只留级切换这一段对照） */
     if (mblen <= 0) {
       if (LEVELS_FOR_COMPARE == 1) { ++weight_lv; return -1; }
       if (++weight_lv < LEVELS_FOR_COMPARE) {
@@ -2349,28 +2959,6 @@ ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next_raw() {
       }
       return -1;
     }
-    sbeg += mblen;
-    ... contraction / previous-context / ja 四级 ...
-    const uint16 *wpage = uca->weights[page];
-    if (!wpage) return next_implicit(wc);
-    wbeg = UCA900_WEIGHT_ADDR(wpage, weight_lv, code);
-    wbeg_stride = UCA900_DISTANCE_BETWEEN_WEIGHTS;
-    num_of_ce_left = UCA900_NUM_OF_CE(wpage, code);
-  } while (!wbeg[0]);
-  uint16 rtn = *wbeg; wbeg += wbeg_stride; --num_of_ce_left;
-  return rtn;
-}
-
-template <class Mb_wc, int LEVELS_FOR_COMPARE>
-ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next() {
-  int res = next_raw();
-  Coll_param *param = cs->coll_param;
-  if (res > 0 && param) {
-    if (param->reorder_param && weight_lv == 0) res = apply_reorder_param(res);  /* ★ 只在一级 */
-    if (param->case_first != CASE_FIRST_OFF)    res = apply_case_first(res);
-  }
-  return res;
-}
 ```
 
 **★ `for_each_weight()` 的 ASCII 批量快路径**（★ 一次处理 4 字节）：
@@ -2378,33 +2966,84 @@ ALWAYS_INLINE int uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::next() {
 ```cpp
 template <class Mb_wc, int LEVELS_FOR_COMPARE>
 template <class T, class U>
-ALWAYS_INLINE void uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::for_each_weight(T func, U preaccept_data) {
+ALWAYS_INLINE void uca_scanner_900<Mb_wc, LEVELS_FOR_COMPARE>::for_each_weight(
+    T func, U preaccept_data) {
   if (cs->tailoring || cs->mbminlen != 1 || cs->coll_param) {
-    /* Slower, generic path. TODO: See if we can accept some character sets with tailorings. */
+    // Slower, generic path.
     int s_res;
-    while ((s_res = next()) >= 0) if (!func(s_res, s_res == 0)) return;
+    while ((s_res = next()) >= 0) {
+      if (!func(s_res, s_res == 0)) return;
+    }
     return;
   }
-  ...
-  const uchar *send_local = (send - sbeg > 3) ? (send - 3) : sbeg;  /* 留 3 字节安全余量 */
+
+  /*
+    Fast path. TODO: See if we can accept some character sets
+    with tailorings.
+  */
+  const uint16 *ascii_wpage =
+      UCA900_WEIGHT_ADDR(uca->weights[0], /*level=*/weight_lv, /*subcode=*/0);
+
+  /*
+    Precalculate the limit for the fast path below, taking care not to form
+    pointers that are before sbeg, as those cannot be legally compared.
+    (In particular, this catches the case of sbeg == send == nullptr.)
+  */
+  const uchar *send_local = (send - sbeg > 3) ? (send - 3) : sbeg;
+
   for (;;) {
-    while ((s_res = more_weight()) >= 0) if (!func(s_res, s_res == 0)) return;
+    /*
+      We could have more weights left from the previous call to next()
+      (if any) that we need to deal with.
+    */
+    int s_res;
+    while ((s_res = more_weight()) >= 0) {
+      if (!func(s_res, s_res == 0)) return;
+    }
+
+    /*
+      Loop in a simple fast path as long as we only have non-ignorable
+      ASCII characters. These characters always have exactly a single weight
+      and consist of only a single byte, so we can skip a lot of the checks
+      we'd otherwise have to do.
+    */
     const uchar *sbeg_local = sbeg;
     while (sbeg_local < send_local && preaccept_data(sizeof(uint32))) {
+      /*
+        Check if all four bytes are in the range 0x20..0x7e, inclusive.
+        These have exactly one weight. Note that this unfortunately does not
+        include tab and newline, which would otherwise be legal candidates.
+
+        See the FastOutOfRange unit test for verification that the bitfiddling
+        trick used here is correct.
+      */
       uint32 four_bytes;
       memcpy(&four_bytes, sbeg_local, sizeof(four_bytes));
-      if (((four_bytes + 0x01010101u) & 0x80808080) ||      /* ★ 任一键 > 0x7E */
-          ((four_bytes - 0x20202020u) & 0x80808080)) break; /* ★ 任一键 < 0x20 */
-      /* Check if all four bytes are in the range 0x20..0x7e, inclusive.
-         These have exactly one weight. Note that this unfortunately does not
-         include tab and newline, which would otherwise be legal candidates. */
+      if (((four_bytes + 0x01010101u) & 0x80808080) ||      // ★ 任一字节 > 0x7E
+          ((four_bytes - 0x20202020u) & 0x80808080))        // ★ 任一字节 < 0x20
+        break;
       const int s_res0 = ascii_wpage[sbeg_local[0]];
-      ... 4 次 func() ...
+      const int s_res1 = ascii_wpage[sbeg_local[1]];
+      const int s_res2 = ascii_wpage[sbeg_local[2]];
+      const int s_res3 = ascii_wpage[sbeg_local[3]];
+      assert(s_res0 != 0);
+      assert(s_res1 != 0);
+      assert(s_res2 != 0);
+      assert(s_res3 != 0);
+      func(s_res0, /*is_level_separator=*/false);
+      func(s_res1, /*is_level_separator=*/false);   // ★ 4 个字符各查一次 ASCII 页、各喂一次 func
+      func(s_res2, /*is_level_separator=*/false);
+      func(s_res3, /*is_level_separator=*/false);
       sbeg_local += sizeof(uint32);
     }
     sbeg = sbeg_local;
+
+    // Do a single code point in the generic path.
     s_res = next_raw();
-    if (s_res == 0) ascii_wpage += UCA900_DISTANCE_BETWEEN_LEVELS;  /* ★ 级切换要换页指针 */
+    if (s_res == 0) {
+      // Level separator, so we have to update our page pointer.
+      ascii_wpage += UCA900_DISTANCE_BETWEEN_LEVELS;   // ★ 级切换要换页指针
+    }
     if (s_res < 0 || !func(s_res, s_res == 0)) return;
   }
 }
@@ -3806,28 +4445,191 @@ void THD::update_charset() {
 > ⚠️ **`sql/field_common_properties.h` 与字符集完全无关**——全文只有 9 个 `enum_field_types` 判定 inline 函数（is_integer_type / is_string_type / is_temporal_* 等）。文件头注释说明它是给 mysqlbinlog 这类工具共用的。
 > ⚠️ **`sql/sql_string.cc` 不存在** —— 真文件是 **`sql-common/sql_string.cc`**；且 `needs_conversion()` 与 `copy_and_convert()` 都定义在**头文件 `include/sql_string.h`**（inline）。
 
-```c
-// my_convert 骨架
-if (任一侧 MY_CS_NONASCII) return my_convert_internal(...);  // 直接慢路径
-// 快路径：批量复制 ASCII（4 字节步进检查 0x80808080），
-// 遇非 ASCII 字符才转入 internal 逐码点处理
+```cpp
+static size_t my_convert_internal(char *to, size_t to_length,
+                                  const CHARSET_INFO *to_cs, const char *from,
+                                  size_t from_length,
+                                  const CHARSET_INFO *from_cs, uint *errors) {
+  int cnvres;
+  my_wc_t wc;
+  const uchar *from_end = (const uchar *)from + from_length;
+  char *to_start = to;
+  uchar *to_end = (uchar *)to + to_length;
+  my_charset_conv_mb_wc mb_wc = from_cs->cset->mb_wc;   // ★ 函数指针只取一次
+  my_charset_conv_wc_mb wc_mb = to_cs->cset->wc_mb;
+  uint error_count = 0;
 
-// my_convert_internal
-for (每个码点) {
-  mb_wc(...) → wc;          // 源字节 → Unicode
-  if (MY_CS_ILSEQ 或 无 Unicode 映射) {
-    error_count++;
-    写入 '?';               // 非法序列替换为问号
-    continue;
+  while (true) {
+    if ((cnvres = (*mb_wc)(from_cs, &wc, pointer_cast<const uchar *>(from),
+                           from_end)) > 0)
+      from += cnvres;
+    else if (cnvres == MY_CS_ILSEQ) {
+      error_count++;
+      from++;
+      wc = '?';                                          // ★ 非法字节：跳 1 字节，替换 '?'
+    } else if (cnvres > MY_CS_TOOSMALL) {
+      /*
+        A correct multibyte sequence detected
+        But it doesn't have Unicode mapping.
+      */
+      error_count++;
+      from += (-cnvres);                                 // ★ 合法但无映射：跳过整字符
+      wc = '?';
+    } else
+      break;  // Not enough characters
+
+  outp:
+    if ((cnvres = (*wc_mb)(to_cs, wc, (uchar *)to, to_end)) > 0)
+      to += cnvres;
+    else if (cnvres == MY_CS_ILUNI && wc != '?') {       // ★ 目标编码不了 → 退化为 '?'
+      error_count++;
+      wc = '?';
+      goto outp;                                         // ★ goto 保证 '?' 一定写得出去
+    } else
+      break;                                             // 目标缓冲不够：静默截断
   }
-  wc_mb(...);               // Unicode → 目标字节
-  if (目标无法编码，MY_CS_ILUNI) { error_count++; 写入 '?'; }
+  *errors = error_count;
+  return (uint32)(to - to_start);
+}
+
+size_t my_convert(char *to, size_t to_length, const CHARSET_INFO *to_cs,
+                  const char *from, size_t from_length,
+                  const CHARSET_INFO *from_cs, uint *errors) {
+  size_t length, length2;
+  /*
+    If any of the character sets is not ASCII compatible,
+    immediately switch to slow mb_wc->wc_mb method.
+  */
+  if ((to_cs->state | from_cs->state) & MY_CS_NONASCII)   // ★ ucs2/utf16/utf32 直接慢路径
+    return my_convert_internal(to, to_length, to_cs, from, from_length, from_cs,
+                               errors);
+
+  length = length2 = std::min(to_length, from_length);
+
+#if defined(__i386__) || defined(_WIN32) || defined(__x86_64__)
+  /*
+    Special loop for i386, it allows to refer to a
+    non-aligned memory block as UINT32, which makes
+    it possible to copy four bytes at once. This
+    gives about 10% performance improvement comparing
+    to byte-by-byte loop.
+  */
+  for (; length >= 4; length -= 4, from += 4, to += 4) {
+    if (uint4korr(from) & 0x80808080) break;              // ★ 4 字节一批判"是否全 ASCII"
+    int4store(to, uint4korr(from));
+  }
+#endif /* __i386__ */
+
+  for (;; *to++ = *from++, length--) {
+    if (!length) {
+      *errors = 0;
+      return length2;                                     // ★ 全程 ASCII：零错误、零转码
+    }
+    if ((static_cast<uchar>(*from)) > 0x7F) /* A non-ASCII character */
+    {
+      size_t copied_length = length2 - length;
+      to_length -= copied_length;
+      from_length -= copied_length;
+      return copied_length + my_convert_internal(to, to_length, to_cs, from,
+                                                 from_length, from_cs, errors);
+    }
+  }
+
+  assert(false);  // Should never get to here
+  return 0;       // Make compiler happy
 }
 ```
+
+三个细节和常见想象不同：**① ASCII 快路径不是"尽力而为"，而是"全部 ASCII 就直接返回"**——`*errors = 0` 且在慢路径从未进入的情况下返回 `length2`（`min(to_length, from_length)`），所以超长输入在纯 ASCII 情形是**静默截断且不算错误**；**② `MY_CS_TOOSMALL` 分支的 `-cnvres`**——`mb_wc` 用负值同时编码"错误类型"和"已消费字节数"，`MY_CS_TOOSMALL` 表示"字节不够（可能是被截断的字符）"，此时直接 `break`，**既不计错也不写占位**；**③ `goto outp` 只在 `wc != '?'` 时用**，避免 `'?'` 本身在目标字符集里编不出来时死循环。
 
 两层设计：ASCII 快路径（大部分数据是 ASCII，4 字节一批检查）包着逐码点慢路径；错误用 '?' 替换并计数，由上层决定告警还是报错。三个错误码的分工：`MY_CS_ILSEQ`（非法字节序列）、`MY_CS_TOOSMALL`（字节不够，非错）、`MY_CS_ILUNI`（合法码点但目标字符集没有）。
 
 **一个隐蔽风险**：`needs_conversion()` 对 binary 源走 `copy_aligned()` **逐字节拷贝、无合法性检查**——把 utf8mb4 编码的字节（如 `X'E5BCA0'`）直接塞进 latin1 列不报错也不转码，读出来就是乱码。binary 是"绕过一切字符语义"的旁路，用时要清楚自己在搬字节不是搬字符。
+
+#### 转义字符落在多字节内部：`escape_with_backslash_is_dangerous`
+
+`CHARSET_INFO` 里有一个名字很长、平时没人看的位：`escape_with_backslash_is_dangerous`。它不是"这个字符集里有没有反斜杠"这种废话属性，而是回答一个更窄的问题——**转义字符（默认 0x5C `\`）会不会作为多字节字符的内部字节出现**。只有五个字符集置 `true`：`big5`、`cp932`、`gbk`、`gb18030`、`sjis`（各自 `strings/ctype-*.cc` 的结构体初始化里按 `_ci` / `_bin` 各写一次，共 10 处，其余字符集全部 `false`）。big5/sjis/cp932/gbk 的双字节形态尾字节覆盖 0x40–0x7E，0x5C 正在其中；gb18030 更极端——四字节形态的第 2、4 字节固定是 0x30–0x39 的数字，一旦 `FIELDS TERMINATED BY` 用了数字，转义符就会被塞进一个合法字符序列的中间。
+
+为什么危险？`SELECT ... INTO OUTFILE` 这类导出路径是**逐字节转义**的：遇到 0x00 就写成 `\0`（即 0x5C 0x30）。如果原始数据里有一个 0xEE 多字节头后跟 0x00，逐字节转义会产出 `0xEE 0x5C 0x30`；用同一个字符集 `LOAD DATA` 回来时，`0xEE 0x5C` 会被当成**一个双字节字符**，转义符被吃掉，语义全错。
+
+服务端的对策是"要么整体转义、要么干脆不转义"，判据就是这个位：
+
+```cpp
+/* sql/query_result.cc, Query_result_export::send_data —— SELECT ... INTO OUTFILE 的转义判定 */
+const CHARSET_INFO *res_charset = res->charset();
+const CHARSET_INFO *character_set_client = thd->variables.character_set_client;
+bool check_following_byte =
+    (res_charset == &my_charset_bin) &&                      // ★ 只对 BINARY/BLOB 列
+    character_set_client->escape_with_backslash_is_dangerous; // ★ 且客户端字符集"危险"
+assert(character_set_client->mbmaxlen == 2 ||
+       my_mbmaxlenlen(character_set_client) == 2 ||           // ★ gb18030 是唯一 4 字节形态
+       !character_set_client->escape_with_backslash_is_dangerous);
+```
+
+进入循环后，普通多字节字符先整体跳过（`my_ismbchar` 返回长度就 `continue`），剩下的单字节才谈转义；命中 `check_following_byte` 时还要额外看**后一个字节**是否可转义：
+
+```cpp
+/* sql/query_result.cc, Query_result_export::send_data —— 看后继字节，必要时连头字节一起转义 */
+if (in_escapable_4_bytes > 0) {
+  need_escape = escape_4_bytes;                 // gb18030：四字节同进同退
+} else if (NEED_ESCAPING(*pos)) {
+  need_escape = true;
+  if (my_mbmaxlenlen(character_set_client) == 2 &&      // ★ 仅 gb18030 成立
+      my_mbcharlen_ptr(character_set_client, pos, end) == 4) {
+    in_escapable_4_bytes = 4;
+    escape_4_bytes = true;
+  }
+} else if (check_following_byte) {
+  int len = my_mbcharlen_ptr(character_set_client, pos, end);
+  if (len == 2 && pos + 1 < end && NEED_ESCAPING(pos[1]))
+    need_escape = true;                          // ★ 尾字节是 0x5C：头字节也得转义
+  else if (len == 4 && my_mbmaxlenlen(character_set_client) == 2 &&
+           pos + 3 < end) {
+    in_escapable_4_bytes = 4;
+    escape_4_bytes = (NEED_ESCAPING(pos[1]) ||
+                      NEED_ESCAPING(pos[2]) || NEED_ESCAPING(pos[3]));
+    need_escape = escape_4_bytes;
+  }
+}
+```
+
+gb18030 的四字节形态需要"全转或全不转"：只转第二个字节会产出 `0x81 0x5C 0x35 0x81 0x30`，读端会把 `0x81 0x30` 当成新的 gb18030 字符头；只转头两字节同样错位。源码里唯一不转的例外是序列中间出现的 0x30——转成 `\0` 会被读成 0x00，而 0x30 本身在 ASCII 区可安全直出。
+
+**binlog 侧的处理更暴力**：`append_query_string()` 如果发现 `csinfo->escape_with_backslash_is_dangerous`，直接放弃引号转义，把整个字符串改写成 `0x…` 十六进制字面量——从根上避开"转义符位于多字节内部"这一类问题，代价是日志里看不见原文。它最主要的调用点是 `Item_func_set_user_var` 把 `SET @var = '…'` 的值写进 binlog 文本，传入的正是 `thd->variables.character_set_client`；`str_to_hex()` 对空串写 `""`、非空则写 `0x` + 逐字节十六进制。
+
+```cpp
+/* sql/log_event.cc —— 把值写成可用于 binlog 的字符串字面量 */
+int append_query_string(const THD *thd, const CHARSET_INFO *csinfo,
+                        String const *from, String *to) {
+  char *beg, *ptr;
+  size_t const orig_len = to->length();
+  if (to->reserve(orig_len + from->length() * 2 + 3)) return 1;
+
+  beg = to->c_ptr_quick() + to->length();
+  ptr = beg;
+  if (csinfo->escape_with_backslash_is_dangerous)      // ★ 危险字符集：直接 0x… 十六进制
+    ptr = str_to_hex(ptr, from->ptr(), from->length());
+  else {
+    *ptr++ = '\'';
+    if (!(thd->variables.sql_mode & MODE_NO_BACKSLASH_ESCAPES)) {
+      ptr +=
+          escape_string_for_mysql(csinfo, ptr, 0, from->ptr(), from->length());
+    } else {
+      const char *frm_str = from->ptr();
+      for (; frm_str < (from->ptr() + from->length()); frm_str++) {
+        /* Using '' way to represent "'" */
+        if (*frm_str == '\'') *ptr++ = *frm_str;
+        *ptr++ = *frm_str;
+      }
+    }
+    *ptr++ = '\'';
+  }
+  to->length(orig_len + ptr - beg);
+  return 0;
+}
+```
+
+三处消费点合起来给出这个位的语义边界：**它只在"字节流里的转义字符可能与字符边界冲突"时起作用**，与比较、排序、转换都无关；也正因为与字符语义无关，它没被放进 `cset`/`coll` 任何一张函数表，而是作为 `CHARSET_INFO` 上一个静态布尔位由消费方自行判断。
 
 #### 案例：mysqldump --default-character-set=binary 与列默认值（转换链上的诡异 bug）
 
@@ -4021,7 +4823,7 @@ outp:
 
 **与 `String::copy` 的语义相反**：`String::copy` 是"尽量转换、转不动替换成 `?`、不回报位置"（用于协议输出、表达式求值）；`well_formed_copy_nchars` 是"不替换、遇到第一个问题就停下并回报位置"（用于严格落盘）。这解释了为什么同一个坏字节在 `SELECT` 里变成 `?`、在 `INSERT` 里却报错。
 
-**★ A 分支的完整源码**（⚠️ **校验 + 拷贝一体**，`memmove` 就在函数体内，不是"只校验"）：
+**★ `well_formed_copy_nchars` 的完整源码**（⚠️ **校验 + 拷贝一体**，`memmove` 就在函数体内，不是"只校验"；A 是同构路径、B 是真转换路径）：
 
 ```cpp
 /* sql-common/sql_string.cc:757 */
@@ -4092,10 +4894,57 @@ size_t well_formed_copy_nchars(const CHARSET_INFO *to_cs, char *to, size_t to_le
       *cannot_convert_error_pos = nullptr;
       if (from_offset) res += to_cs->mbminlen;
     }
-  } else { /* 分支 B：真转换 —— 见上文骨架 */ }
+  } else {  // 分支 B：真转换 —— 源/目标都不是 binary，且两者字符集不同
+    int cnvres;
+    my_wc_t wc;
+    my_charset_conv_mb_wc mb_wc = from_cs->cset->mb_wc;
+    my_charset_conv_wc_mb wc_mb = to_cs->cset->wc_mb;
+    const uchar *from_end = (const uchar *)from + from_length;
+    uchar *to_end = (uchar *)to + to_length;
+    char *to_start = to;
+    *well_formed_error_pos = nullptr;
+    *cannot_convert_error_pos = nullptr;
+
+    for (; nchars; nchars--) {
+      const char *from_prev = from;
+      if ((cnvres = (*mb_wc)(from_cs, &wc, pointer_cast<const uchar *>(from),
+                             from_end)) > 0)
+        from += cnvres;
+      else if (cnvres == MY_CS_ILSEQ) {
+        if (!*well_formed_error_pos) *well_formed_error_pos = from;   // ★ 只记第一个位置
+        from++;
+        wc = '?';                                                     // ★ 仍然替换，保证长度可算
+      } else if (cnvres > MY_CS_TOOSMALL) {
+        /*
+          A correct multibyte sequence detected
+          But it doesn't have Unicode mapping.
+        */
+        if (!*cannot_convert_error_pos) *cannot_convert_error_pos = from;
+        from += (-cnvres);
+        wc = '?';
+      } else
+        break;  // Not enough characters
+
+    outp:
+      if ((cnvres = (*wc_mb)(to_cs, wc, (uchar *)to, to_end)) > 0)
+        to += cnvres;
+      else if (cnvres == MY_CS_ILUNI && wc != '?') {
+        if (!*cannot_convert_error_pos) *cannot_convert_error_pos = from_prev;
+        wc = '?';
+        goto outp;
+      } else {
+        from = from_prev;                                             // ★ 目标写不下：回退本次消费
+        break;
+      }
+    }
+    *from_end_pos = from;
+    res = to - to_start;
+  }
   return res;
 }
 ```
+
+分支 B 与 `my_convert_internal` 的骨架几乎同构（同样的 `mb_wc` → `wc_mb`、同样的 `MY_CS_ILSEQ`/`MY_CS_TOOSMALL`/`MY_CS_ILUNI` 三态），差别只在**错误位置要不要记下来、以及记在哪**：`my_convert` 只累加 `error_count`；这里要维护 `well_formed_error_pos` / `cannot_convert_error_pos` 两个"首错位置"，供上层 `check_string_copy_error` 翻译成具体字段与行号的 SQL 警告。第三个分支的 `from = from_prev` 也很关键——目标缓冲写不下时**回退到本字符起点**再 break，否则 `*from_end_pos` 会指向一个字符的中间，上层报错会指错位置。
 
 > ★★ **`my_well_formed_len_utf8mb4()` 里有个关键的"不完整 vs 非法"区分**：`*error = b < e ? 1 : 0;`——**还有剩余字节才算真非法**，刚好到缓冲区末尾只是"不完整"，`error = 0`。这是 `TOOSMALL` 与 `ILSEQ` 的分界。
 
@@ -4135,35 +4984,7 @@ size_t well_formed_copy_nchars(const CHARSET_INFO *to_cs, char *to, size_t to_le
 >   }
 > ```
 
-**★ `my_convert()` 的 ASCII 快路径**（★ 与 `well_formed_copy_nchars` 是**两条不同的转换链**）：
-
-```cpp
-size_t my_convert(char *to, size_t to_length, const CHARSET_INFO *to_cs,
-                  const char *from, size_t from_length,
-                  const CHARSET_INFO *from_cs, uint *errors) {
-  /* If any of the character sets is not ASCII compatible,
-     immediately switch to slow mb_wc->wc_mb method. */
-  if ((to_cs->state | from_cs->state) & MY_CS_NONASCII)
-    return my_convert_internal(...);      /* ★★ 任一非 ASCII 兼容 → 一个字节都不快拷 */
-
-  length = length2 = std::min(to_length, from_length);
-#if defined(__i386__) || defined(_WIN32) || defined(__x86_64__)
-  for (; length >= 4; length -= 4, from += 4, to += 4) {
-    if (uint4korr(from) & 0x80808080) break;      /* ★ 4 字节一组：任一高位为 1 就退出 */
-    int4store(to, uint4korr(from));
-  }
-#endif
-  for (;; *to++ = *from++, length--) {
-    if (!length) { *errors = 0; return length2; }
-    if ((static_cast<uchar>(*from)) > 0x7F) {     /* 首个非 ASCII 字节处"切一刀" */
-      size_t copied_length = length2 - length;
-      to_length -= copied_length; from_length -= copied_length;
-      return copied_length + my_convert_internal(to, to_length, to_cs, from,
-                                                 from_length, from_cs, errors);
-    }
-  }
-}
-```
+**★ 与 `well_formed_copy_nchars` 是两条方向相反的转换链**：`my_convert()` 的形状是"先假定整段是 ASCII、4 字节一批快拷，遇到第一个 >0x7F 的字节才切到 `my_convert_internal()` 逐码点解码再编码"——它的完整源码（含 i386 快路径、`MY_CS_NONASCII` 短路、三个错误码的处理）见「协议层转换链」一节，这里不重复。差别在于：`my_convert` **宽松替换、不回报位置**（读路径/协议输出），`well_formed_copy_nchars` **遇问题即停、回报位置**（写路径）。
 
 > ★★ **`copy_and_convert()` 只是 `my_convert()` 的一行 inline 壳**（`include/sql_string.h:140`），没有独立实现。
 > ★ `my_convert_internal()` 的三种错误处理：`MY_CS_ILSEQ` → 吞 1 字节换 `'?'`；`cnvres > MY_CS_TOOSMALL`（合法但无 Unicode 映射）→ 吞整字符换 `'?'`；`MY_CS_ILUNI` → **降级成 `'?'` 再 `goto outp` 重试一次**，仍失败才 break。
@@ -4218,35 +5039,120 @@ size_t convert_to_printable(char *to, size_t to_len, const char *from,
 
 四个设计点：① **转 `\xXX` 的条件包含 `from_cs->mbminlen != 1`**——对 UCS2 这类字符集，即使字节落在可打印区间也一律转义（逐字节打印会破坏字符边界）；② **`"..."` 的位置**是"最后一次还能放 3 字节的地方"（`dots`），只有"输入没读完"（`f < from + from_len`）时才追加——用于提示"错误内容在中间被截断"；③ **`assert(to_len >= 8)`** 的来源：`"\xXX..."` 5 字节 + `'\0'`；④ 它是**错误消息专用**工具（调用点：`Field_longstr::check_string_copy_error`、`Query_result_send::send_data`、`thd`/`Item_func` 的错误构造）。**`convert_to_printable_ascii` 在 8.0.39 不存在**（只有它与 `bin_to_hex_str`）。
 
-#### 两条落盘入口：string/varstring 走 well_formed，blob/enum/set 走 String::copy
+#### 各 Field 的落盘入口：well_formed 是 CHAR/VARCHAR/BLOB 的共同终点
 
-上一节讲了"落盘守门人"，但**不是所有 Field 都走它**——实际有两条入口，判据是列的存储形态：
+上一节讲了"落盘守门人"，但**不是所有 Field 都走它**——按列的存储形态分两类：
 
 | 列类型 | 入口 | 调用链 |
 |---|---|---|
-| `Field_string`（CHAR）/ `Field_varstring`（VARCHAR） | **`well_formed_copy_nchars`** | `store` → `field_well_formed_copy_nchars`（薄包装）→ `well_formed_copy_nchars` |
-| `Field_blob` / `Field_enum` / `Field_set` | **`needs_conversion_on_storage` + `String::copy`** | `store` → 不转换则直接存指针+长度；转换则 `String::copy` → `my_convert` |
+| `Field_string`（CHAR）/ `Field_varstring`（VARCHAR）/ `Field_blob`（BLOB/TEXT） | **`well_formed_copy_nchars`** | `store` → `field_well_formed_copy_nchars`（薄包装）→ `well_formed_copy_nchars` |
+| `Field_enum` / `Field_set` | **`needs_conversion_on_storage` + `String::copy`** | `store` → 需要时 `String::copy`（→ `my_convert`，宽松替换）→ `lengthsp` → `find_type2` 查表 |
 
 ```cpp
-// Field_string::store（sql/field.cc）——无条件走 well_formed 路径
-copy_length = field_well_formed_copy_nchars(field_charset, (char *)ptr, field_length,
-                                            cs, from, length,
-                                            field_length / field_charset->mbmaxlen,
-                                            &well_formed_error_pos, ...);
-if (copy_length < field_length)   // 不足部分用 pad_char 填充
-  field_charset->cset->fill(field_charset, (char *)ptr + copy_length,
-                            field_length - copy_length, field_charset->pad_char);
-return check_string_copy_error(well_formed_error_pos, cannot_convert_error_pos,
-                               from_end_pos, from + length, false, cs);
+type_conversion_status Field_string::store(const char *from, size_t length,
+                                           const CHARSET_INFO *cs) {
+  ASSERT_COLUMN_MARKED_FOR_WRITE;
+  size_t copy_length;
+  const char *well_formed_error_pos;
+  const char *cannot_convert_error_pos;
+  const char *from_end_pos;
 
-// Field_blob::store —— 另一条路
-if (!String::needs_conversion_on_storage(length, cs, field_charset)) {
-  store_ptr_and_length(...); return TYPE_OK;      // 不转换：只存指针 + 长度
+  copy_length = field_well_formed_copy_nchars(
+      field_charset, (char *)ptr, field_length, cs, from, length,
+      field_length / field_charset->mbmaxlen, &well_formed_error_pos,  // ★ nchars 用"字符数"
+      &cannot_convert_error_pos, &from_end_pos);
+
+  /* Append spaces if the string was shorter than the field. */
+  if (copy_length < field_length)
+    field_charset->cset->fill(field_charset, (char *)ptr + copy_length,
+                              field_length - copy_length,
+                              field_charset->pad_char);              // ★ CHAR 补空格在这里，不在 InnoDB
+
+  return check_string_copy_error(well_formed_error_pos,
+                                 cannot_convert_error_pos, from_end_pos,
+                                 from + length, false, cs);          // ★ 把位置翻译成警告/错误
 }
-tmpstr.copy(from, length, cs, field_charset, &dummy_errors);   // 转换：走 String::copy
+```
+
+`Field_blob` 走同一条守门人，但多了两步：先算目标长度上限，再处理"源指针落在 `value` 自身缓冲里"的自引用场景（`value.alloc()` 会让旧指针失效）：
+
+```cpp
+type_conversion_status Field_blob::store(const char *from, size_t length,
+                                         const CHARSET_INFO *cs) {
+  ASSERT_COLUMN_MARKED_FOR_WRITE;
+
+  if (table->blob_storage)  // GROUP_CONCAT with ORDER BY | DISTINCT
+    return store_to_mem(from, length, cs,
+                        current_thd->variables.group_concat_max_len,
+                        table->blob_storage);
+
+  return store_internal(from, length, cs);
+}
+
+type_conversion_status Field_blob::store_internal(const char *from,
+                                                  size_t length,
+                                                  const CHARSET_INFO *cs) {
+  size_t new_length;
+  char buff[STRING_BUFFER_USUAL_SIZE], *tmp;
+  String tmpstr(buff, sizeof(buff), &my_charset_bin);
+
+  THD *thd = current_thd;
+
+  size_t max_len = max_data_length();
+  if (from >= value.ptr() && from <= value.ptr() + value.length()) {   // ★ 自引用：先救出源数据
+    if (!String::needs_conversion_on_storage(length, cs, field_charset)) {
+      if (length > max_len) {
+        store_ptr_and_length(from, max_len);
+        if (thd->check_for_truncated_fields) {                        // ★ 截断路径
+          if (thd->is_strict_mode() && !thd->lex->is_ignore())
+            set_warning(Sql_condition::SL_WARNING, ER_DATA_TOO_LONG, 1);
+          else
+            set_warning(Sql_condition::SL_WARNING, WARN_DATA_TRUNCATED, 1);
+        }
+        return TYPE_WARN_TRUNCATED;
+      }
+      store_ptr_and_length(from, length);
+      return TYPE_OK;
+    }
+    if (tmpstr.copy(from, length, cs)) goto oom_error;
+    from = tmpstr.ptr();
+  }
+
+  new_length = min<size_t>(max_len, field_charset->mbmaxlen * length); // ★ 上限按 mbmaxlen 放大
+
+  if (value.alloc(new_length)) goto oom_error;
+
+  tmp = value.ptr();
+
+  {
+    const char *well_formed_error_pos;
+    const char *cannot_convert_error_pos;
+    const char *from_end_pos;
+    /*
+      "length" is OK as "nchars" argument to well_formed_copy_nchars as this
+      is never used to limit the length of the data. The cut of long data
+      is done with the new_length value.
+    */
+    size_t copy_length = field_well_formed_copy_nchars(
+        field_charset, tmp, new_length, cs, from, length, length,     // ★ nchars 传 length：截断交给 new_length
+        &well_formed_error_pos, &cannot_convert_error_pos, &from_end_pos);
+
+    store_ptr_and_length(tmp, copy_length);
+    return check_string_copy_error(well_formed_error_pos,
+                                   cannot_convert_error_pos, from_end_pos,
+                                   from + length, true, cs);          // ★ 第五参 true：BLOB 的截断也算非法
+  }
+
+oom_error:
+  /* Fatal OOM error */
+  reset();
+  return TYPE_ERR_OOM;
+}
 ```
 
 注意 `Field_string::store` 里两个细节：**① `nchars = field_length / mbmaxlen`**（按字符数而非字节数限制，正是 `well_formed_copy_nchars` 的 `nchars` 参数）；**② 不足部分用 `cset->fill` + `pad_char` 填充**——CHAR 的"补空格"在这里发生（而不是在 InnoDB 侧）。
+
+`Field_blob::store_internal` 与它有三处有意为之的不同：**`nchars` 直接传 `length`**（源码注释明说"绝不用于限长"，截断交给 `new_length = min(max_len, mbmaxlen * length)`）；**先 `value.alloc()` 再拷**，所以要处理"`from` 指向 `value` 自己"的自引用（用栈上的 `tmpstr` 中转）；**`check_string_copy_error` 第五参传 `true`**，让超长截断也按"非法内容"报错，而不是像 CHAR 那样静默补空格。ENUM/SET 走的是另一条语义：`String::copy` 宽松替换 → `lengthsp` 去尾空格 → `find_type2` 查表，**不在列表里的值不报 `well_formed` 错，而是落到 0 号成员并给 `WARN_DATA_TRUNCATED`**。
 
 #### `Copy_field` 只做分派，不做转换
 
@@ -4742,7 +5648,7 @@ my_strnncollsp_uca_900
 | `struct MY_UCA_WEIGHT` / `weight[2]` / `level` | **不存在** → 契约节点用 `MY_CONTRACTION::weight[25]`；900 单字符权重是 `uint16` 页数组，级间靠 `UCA900_DISTANCE_BETWEEN_LEVELS=256` |
 | `MY_TAILORING` | **不存在** → `CHARSET_INFO::tailoring`（`const char*`）+ 解析产物 `MY_COLL_RULES` / `MY_COLL_RULE` |
 | `my_uca_load_open()` | **不存在** → `my_coll_init_uca()` → `create_tailoring()` |
-| `my_uca_v900` 在 `ctype-uca.cc` | **不在** → 在 **`strings/uca900_data.h:270943`**（`my_uca_v400`/`v520` 才在 ctype-uca.cc） |
+| `my_uca_v900` 在 `ctype-uca.cc` | **不在** → 在 **`strings/uca900_data.h`**（`my_uca_v400`/`v520` 才在 ctype-uca.cc） |
 | `my_charpos_utf8mb4()` | **不存在** → **`my_charpos_mb4()`** |
 | `my_ismbchar_utf8mb4()` 有位图预筛 | **没有** → 它只是三行薄封装；8 字节 ASCII 位图快路径**只存在于 `my_charpos_mb4()`**，全仓仅此一处 |
 | `my_stpcpy_dn()` | **不存在**（0 命中）→ `my_stpcpy()` + `my_casedn_str(files_charset_info, …)` |
@@ -4776,11 +5682,11 @@ my_strnncollsp_uca_900
 
 **官方文档**
 - [MySQL Globalization → 1.10.1 Unicode Character Sets](https://dev.mysql.com/doc/mysql-g11n-excerpt/8.0/en/charset-unicode-sets.html)——★ 本节的权威基准：UCA 版本对应关系（`unicode_ci`=4.0.0 / `_520_ci`=5.2.0 / `_0900_*`=9.0.0，且 0900 系列同时基于 **CLDR v30**）、pad 属性清单、implicit weight 官方算法、`general_ci` vs `unicode_ci` 的权威结论（`ß=s` vs `ß=ss`）、非 BMP 字符权重、语言 specifier 表
-- *Unicode Technical Standard #10: Unicode Collation Algorithm* —— 权重级别模型（§4）、implicit weight（§7.1.3）、contraction（§4.2）；DUCET 权重数据见 unicode.org 的 allkeys.txt
+- *Unicode Technical Standard #10: Unicode Collation Algorithm*（[TR10](https://www.unicode.org/reports/tr10/)）——权重级别模型（§4）、implicit weight（§7.1.3）、contraction（§4.2）；DUCET 权重数据见 unicode.org 的 allkeys.txt
 
 **WorkLog**
-- WL#4013：utf8mb4（完整 Unicode）引入
-- WL#10461 / WL#12357 系列：UCA 9.0.0 collation（utf8mb4_0900_*）
+- [WL#4013](https://dev.mysql.com/worklog/task/?id=4013)：utf8mb4（完整 Unicode）引入
+- [WL#10461](https://dev.mysql.com/worklog/task/?id=10461) / [WL#12357](https://dev.mysql.com/worklog/task/?id=12357) 系列：UCA 9.0.0 collation（utf8mb4_0900_*）
 
 **Bug 论坛**
 - [Bug#119463](https://bugs.mysql.com/bug.php?id=119463)：`utf8mb4_0900_ai_ci` 下 `lower('aaaȾbbb')` 截断为 `'aaaⱦ'`——大小写转换 inplace 下字节膨胀导致 src/dst 错位（本篇「大小写转换」节完整剖析根因与三层修复链；本地仓库含修复 commit 与测试 `mysql-test/suite/collations/t/bug_119463.test`）

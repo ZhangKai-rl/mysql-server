@@ -650,6 +650,482 @@ mysqld_main
 
 `servers_init` 那条 `if` 的理由写在注释里：升级时 bootstrap 线程已经从 `mysql.servers` 初始化过了，不必再做一遍。
 
+### ★ `init_server_components()` 源码（S11 的实体）
+
+它实际有 **831 行**（`sql/mysqld.cc:6170-7001`）。下面按"依赖顺序最值得看"的 8 段摘录，
+`...` 处已标注省略内容。
+
+#### 段 1：前置基础设施（6170-6214）
+
+```cpp
+static int init_server_components() {
+  DBUG_TRACE;
+  /*
+    We need to call each of these following functions to ensure that
+    all things are initialized so that unireg_abort() doesn't fail
+  */
+  mdl_init();
+  partitioning_init();
+  if (table_def_init() || hostname_cache_init(host_cache_size))
+    unireg_abort(MYSQLD_ABORT_EXIT);
+
+  /*
+    This load function has to be called after the opt_plugin_dir variable
+    is initialized else it will fail to load.
+    The unload of these components will be done by minimal_chassis_deinit().
+    So, no need to call unload of these components.
+    Since, it is an optional component required for GR, audit log etc. The
+    error check of the service availability has to be done by those
+    plugins/components.
+  */
+  if (!is_help_or_validate_option() && !opt_initialize)
+    dynamic_loader_srv->load(component_urns, NUMBER_OF_COMPONENTS);
+
+  /*
+    Timers not needed if only starting with --help.
+  */
+  if (!is_help_or_validate_option()) {
+    if (my_timer_initialize())
+      LogErr(ERROR_LEVEL, ER_CANT_INIT_TIMER, errno);
+    else
+      have_statement_timeout = SHOW_OPTION_YES;
+  }
+
+  randominit(&sql_rand, (ulong)server_start_time, (ulong)server_start_time / 2);
+  setup_fpu();
+
+  setup_error_log();  // opens the log if needed
+
+  enter_cond_hook = thd_enter_cond;
+  exit_cond_hook = thd_exit_cond;
+  enter_stage_hook = thd_enter_stage;
+  set_waiting_for_disk_space_hook = thd_set_waiting_for_disk_space;
+  is_killed_hook = thd_killed;
+
+  xa::Transaction_cache::initialize();
+```
+
+/* 【注】★ 开头那句注释透露了设计意图：**先把 `unireg_abort()` 所需的东西都初始化好**，
+   这样后面任何一步失败都能安全地走 `unireg_abort` 退出。 */
+
+#### 段 2：错误日志组件化——全函数里"为什么"注释最密的一处（6216-6246）
+
+```cpp
+  /*
+    Try to read the previous run's error log and make it available in
+    performance_schema.error_log. Activate all error logging services
+    requested by the user in @@global.log_error_services (now that the
+    component infrastructure is available), flush the buffered error
+    messages to performance schema and to configured services, and end
+    error log buffering.
+
+    Pre-requisites:
+    We depend on component_infrastructure_init() and setup_error_log()
+    above. init_common_variables() additionally gives us a correctly
+    set up umask etc., and keyring-migration may modify the log-target,
+    so we wait that out as well. It should be safe to go before the
+    component-autoload above ("component_urns") for the time being,
+    but that may not be the case in the future, so we're playing it
+    safe. Altogether by the time we get here, we're usually within
+    a second of start-up, with a half-dozen or less messages buffered
+    if no issues were encountered.
+  */
+  if (setup_error_log_components()) unireg_abort(MYSQLD_ABORT_EXIT);
+
+  if (MDL_context_backup_manager::init()) {
+    LogErr(ERROR_LEVEL, ER_OOM);
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+
+  /*
+    initialize delegates for extension observers, errors have already
+    been reported in the function
+  */
+  if (delegates_init()) unireg_abort(MYSQLD_ABORT_EXIT);
+```
+
+/* 【注】★ 这段解释了**错误日志为什么要分阶段**：启动初期"目标（dest）"还不确定
+   （组件没加载、keyring 迁移可能改 log-target），所以先**缓冲**，等这些都定了再一次性刷出。
+   这正是 `log_error_stage_set()` 那四个阶段存在的理由。 */
+
+#### 段 3：`tc_log` 先用 dummy 占位 + UUID + 早期插件（6493-6525）
+
+```cpp
+  /*
+    We need to initialize the UDF globals early before reading the proc table
+    and before the server component initialization to allow other components
+    to register their UDFs at init time and de-register them at deinit time.
+  */
+  udf_init_globals();
+
+  /*
+    Set tc_log to point to TC_LOG_DUMMY early in order to allow plugin_init()
+    to commit attachable transaction after reading from mysql.plugin table.
+    If necessary tc_log will be adjusted to point to correct TC_LOG instance
+    later.
+  */
+  tc_log = &tc_log_dummy;
+
+  /*
+   Each server should have one UUID. We will create it automatically, if it
+   does not exist. It should be initialized before opening binlog file. Because
+   server's uuid will be stored into the new binlog file.
+  */
+  if (!is_help_or_validate_option() && init_server_auto_options()) {
+    LogErr(ERROR_LEVEL, ER_CANT_CREATE_UUID);
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+
+  /* note: Load early plugins */
+  if (plugin_register_early_plugins(&remaining_argc, remaining_argv,
+                                    (is_help_or_validate_option())
+                                        ? PLUGIN_INIT_SKIP_INITIALIZATION
+                                        : 0)) {
+    LogErr(ERROR_LEVEL, ER_CANT_INITIALIZE_EARLY_PLUGINS);
+    unireg_abort(1);
+  }
+```
+
+/* 【注】① ★ `tc_log = &tc_log_dummy` 是个**占位**：此时还没有事务协调者，
+   但读 `mysql.plugin` 表需要一个"能提交 attachable 事务"的对象，所以先用 dummy 顶上，
+   等到 `total_ha_2pc` 确定后再换成 `&mysql_bin_log` 或 `&tc_log_mmap`（见段 6）。
+   ② UUID 必须在**打开 binlog 之前**生成，因为它要写进新 binlog 文件。 */
+
+#### 段 4：内建插件 → `dd::init()`（6527-6574）
+
+```cpp
+  /* note: Load builtin plugins, initialize MyISAM, CSV and InnoDB */
+  if (plugin_register_builtin_and_init_core_se(&remaining_argc,
+                                               remaining_argv)) {
+    if (!opt_validate_config)
+      LogErr(ERROR_LEVEL, ER_CANT_INITIALIZE_BUILTIN_PLUGINS);
+    unireg_abort(1);
+  }
+
+  /*
+    Needs to be done before dd::init() which runs DDL commands (for real)
+    during instance initialization.
+  */
+  init_sql_command_flags();
+
+  /*
+    plugin_register_dynamic_and_init_all() needs DD initialized.
+    Initialize DD to create data directory using current server.
+  */
+  if (opt_initialize) {
+    if (!is_help_or_validate_option()) {
+      if (dd::init(dd::enum_dd_init_type::DD_INITIALIZE)) {
+        LogErr(ERROR_LEVEL, ER_DD_INIT_FAILED);
+        unireg_abort(1);
+      }
+
+      if (dd::init(dd::enum_dd_init_type::DD_INITIALIZE_SYSTEM_VIEWS)) {
+        LogErr(ERROR_LEVEL, ER_SYSTEM_VIEW_INIT_FAILED);
+        unireg_abort(1);
+      }
+    }
+  } else {
+    /*
+      Initialize DD in case of upgrade and normal normal server restart.
+      It is detected if we are starting on old data directory or current
+      data directory. If it is old data directory, DD tables are created.
+      If server is starting on data directory with DD tables, DD is initialized.
+    */
+    if (!is_help_or_validate_option() &&
+        dd::init(dd::enum_dd_init_type::DD_RESTART_OR_UPGRADE)) {
+      LogErr(ERROR_LEVEL, ER_DD_INIT_FAILED);
+
+      /* If clone recovery fails, we rollback the files to previous
+      dataset and attempt to restart server. */
+      int exit_code =
+          clone_recovery_error ? MYSQLD_RESTART_EXIT : MYSQLD_ABORT_EXIT;
+      unireg_abort(exit_code);
+    }
+  }
+```
+
+/* 【注】★ 三个顺序约束都在注释里：① `init_sql_command_flags()` 必须在
+   `dd::init()` **之前**（因为 dd::init 会真的跑 DDL）；② 动态插件必须在 DD **之后**
+   （要读 `mysql.plugin`）；③ clone 恢复失败时用 `MYSQLD_RESTART_EXIT` 而非
+   `MYSQLD_ABORT_EXIT`——**回滚文件后自动重启一次**。 */
+
+#### 段 5：动态插件——全函数最长的一段"为什么"（6576-6605）
+
+```cpp
+  /*
+   During plugin initialization, a plugin may expect (depending on what the
+   plugin actually does) to find a functional server, including:
+   - mysql system tables
+   - information schema tables
+   - performance schema tables
+   - data dictionary
+   - components / services, including the registry service
+   During the server installation, all these parts are not available yet, as
+   they are created during the installation process with mysqld --initialize.
+
+   As a result, plugins are not loaded during mysqld --initialize, so that
+   the server install can proceed and complete before any plugin is loaded
+   through any config file or pre-programmed command line.
+  */
+  int flags = 0;
+
+  if (opt_noacl) flags |= PLUGIN_INIT_SKIP_PLUGIN_TABLE;
+  if (is_help_or_validate_option())
+    flags |= PLUGIN_INIT_SKIP_INITIALIZATION | PLUGIN_INIT_SKIP_PLUGIN_TABLE;
+  if (opt_initialize) flags |= PLUGIN_INIT_SKIP_DYNAMIC_LOADING;
+
+  /*
+    In the case of upgrade, we need to delay initialization of plugins that
+    depend on e.g. mysql tables that will be changed during upgrade.
+  */
+  if (!is_help_or_validate_option() && !opt_initialize &&
+      !dd::upgrade::no_server_upgrade_required() &&
+      opt_upgrade_mode != UPGRADE_MINIMAL)
+    flags |= PLUGIN_INIT_DELAY_UNTIL_AFTER_UPGRADE;
+```
+
+/* 【注】★ 这就是"**两阶段插件注册**"的全部理由：`--initialize` 时服务器还"不完整"
+   （系统表/I_S/P_S/DD 都还没建），插件加载了也会失败，所以整批跳过，
+   等安装完成再说。升级时则**延迟**到 upgrade 之后再初始化依赖 mysql 表的插件。 */
+
+#### 段 6：SE 初始化 → 默认 SE → `tc_log` 定型（6804-6880，节选）
+
+```cpp
+  /* We have to initialize the storage engines before CSV logging */
+  if (ha_init()) {
+    LogErr(ERROR_LEVEL, ER_CANT_INIT_DBS);
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+  ...
+  if (log_output_options & LOG_TABLE) {
+    /* Fall back to log files if the csv engine is not loaded. */
+    LEX_CSTRING csv_name = {STRING_WITH_LEN("csv")};
+    if (!plugin_is_ready(csv_name, MYSQL_STORAGE_ENGINE_PLUGIN)) {
+      LogErr(ERROR_LEVEL, ER_NO_CSV_NO_LOG_TABLES);
+      log_output_options = (log_output_options & ~LOG_TABLE) | LOG_FILE;
+    }
+  }
+  ...
+  /*
+    Set the default storage engines
+  */
+  if (initialize_storage_engine(default_storage_engine, "",
+                                &global_system_variables.table_plugin))
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  if (initialize_storage_engine(default_tmp_storage_engine, " temp",
+                                &global_system_variables.temp_table_plugin))
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  ...
+  DBUG_EXECUTE_IF("total_ha_2pc_equals_2", total_ha_2pc = 2;);
+  if (total_ha_2pc > 1 || (1 == total_ha_2pc && opt_bin_log)) {
+    if (opt_bin_log)
+      tc_log = &mysql_bin_log;
+    else
+      tc_log = &tc_log_mmap;
+  }
+```
+
+/* 【注】① ★ `/* We have to initialize the storage engines before CSV logging */`
+   ——因为 `log_output=TABLE` 是把日志写进 **CSV 引擎的 `general_log`/`slow_log` 表**，
+   CSV 没起来就没法写表，所以注释里说"回退到文件"；② `tc_log` 在这里才**定型**：
+   `total_ha_2pc > 1`（有多个支持 2PC 的引擎）或"只有一个但有 binlog"时才需要真正的 TC。 */
+
+#### 段 7：崩溃恢复与真正建 binlog（6888-6939）
+
+```cpp
+  RUN_HOOK(server_state, before_recovery, (nullptr));
+  if (tc_log->open(opt_bin_log ? opt_bin_logname : opt_tc_log_file)) {
+    LogErr(ERROR_LEVEL, ER_CANT_INIT_TC_LOG);
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+
+  if (dd::reset_tables_and_tablespaces()) {
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+  ha_post_recover();
+
+  /*
+    Add prepared XA transactions into the cache of XA transactions and acquire
+    mdl lock for every table involved in any of these prepared XA transactions.
+    This step moved away from the function ha_recover() in order to avoid
+    possible suspending on acquiring EXCLUSIVE mdl lock on tables inside the
+    function dd::reset_tables_and_tablespaces() when table cache being reset.
+  */
+  if (Recovered_xa_transactions::instance()
+          .recover_prepared_xa_transactions()) {
+    unireg_abort(MYSQLD_ABORT_EXIT);
+  }
+  ...
+  if (opt_bin_log) {
+    ...
+    /* create new binlog file when started here. */
+    if (mysql_bin_log.open_binlog(opt_bin_logname, nullptr, max_binlog_size,
+                                  false, true /*need_lock_index=true*/,
+                                  true /*need_sid_lock=true*/, nullptr)) {
+      mysql_mutex_unlock(log_lock);
+      unireg_abort(MYSQLD_ABORT_EXIT);
+    }
+```
+
+/* 【注】★ XA 恢复那段注释说明了一个**真实的死锁规避**：原本 XA 恢复在
+   `ha_recover()` 里，但它要拿表的 EXCLUSIVE MDL，而 `dd::reset_tables_and_tablespaces()`
+   正在重置表缓存——两者会互相等，所以把 XA 恢复**挪到之后**。 */
+
+#### 段 8：收尾（6990-7001）
+
+```cpp
+  /* Initialize the optimizer cost module */
+  init_optimizer_cost_module(true);
+  ft_init_stopwords();
+
+  init_max_user_conn();
+
+#if defined(MYSQL_ICU_DATADIR)
+  init_icu_data_directory();
+#endif  // MYSQL_ICU_DATADIR
+
+  return 0;
+}
+```
+
+### ★ 一批名字在本树不存在（直述事实）
+
+| 常见说法 | 8.0.39 真相 |
+|---|---|
+| `plugin_init()` | **不存在**（只在注释里残留）。真名三个：`plugin_register_early_plugins` / `plugin_register_builtin_and_init_core_se` / `plugin_register_dynamic_and_init_all`（`sql/sql_plugin.cc:1501/1556/1779`） |
+| `plugins_inited` | **不存在** → `dynamic_plugins_are_initialized`（`mysqld.cc:6637`）、`mysqld_server_started`（`mysqld.cc:2001`） |
+| `init_slave()` | **不存在** → `ReplicaInitializer replica_initializer(...)`（`mysqld.cc:8174`） |
+| `mysql_bin_log.init()` | **不存在**。构造在 `main()` 之前跑；补齐动作在 `init_common_variables()`：`set_psi_keys()`（`mysqld.cc:4824`）、`init_pthread_objects()`（`mysqld.cc:4844`） |
+| `set_server_running` | **不存在** → `server_operational_state = SERVER_OPERATING`（`mysqld.cc:8282`）+ `server_components_initialized()`（`mysqld.cc:8270`） |
+| `initialize_data_directory` / `initialize_schema` / `opt_bootstrap` | **都不存在** → `initialize_create_data_directory()`（`sql/sql_initialize.cc:227`）、`dd::init(dd::enum_dd_init_type)`（`sql/dd/impl/dictionary_impl.cc:104`）、`opt_initialize` + `bootstrap::run_bootstrap_thread()`（`sql/bootstrap.cc:357`） |
+| `innodb_start_or_create_for_mysql` / `innobase_init` | **都不存在** → `innodb_init()`（`ha_innodb.cc:5122`，插件声明里的 init 回调）与 `innobase_ddse_dict_init()`（`ha_innodb.cc:12907`） |
+| `LOG_ERROR_STAGE_STARTING_UP` | **不存在**。`enum log_error_stage` 只有 4 个值：`BUFFERING` / `COMPONENTS` / `COMPONENTS_AND_PFS` / `SHUTTING_DOWN` |
+
+`server_components_initialized()` 的定义（`mysqld.cc:1992-2004`）——**它就是"宣告 ready"**：
+
+```cpp
+/**
+  Notify any waiters that the server components have been initialized.
+  Used by the signal handler thread and by Cluster.
+
+  @see signal_hand
+*/
+static void server_components_initialized() {
+  mysql_mutex_lock(&LOCK_server_started);
+  mysqld_server_started = true;
+  mysql_cond_broadcast(&COND_server_started);
+  mysql_mutex_unlock(&LOCK_server_started);
+}
+```
+
+/* 【注】★ 唤醒的是**阻塞中的信号线程**——信号线程在收到 SIGTERM 后若发现
+   服务器还没起来，会等这个条件变量。这样"启动中途收到关闭信号"也能正确处理。 */
+
+### ★ `dd::init()` 的分派表：一个入口六种模式
+
+`sql/dd/impl/dictionary_impl.cc:104-192`（节选）：
+
+```cpp
+bool Dictionary_impl::init(enum_dd_init_type dd_init) {
+  if (dd_init == enum_dd_init_type::DD_INITIALIZE ||
+      dd_init == enum_dd_init_type::DD_RESTART_OR_UPGRADE) {
+    assert(!Dictionary_impl::s_instance);
+    ...
+    std::unique_ptr<Dictionary_impl> d(new Dictionary_impl());
+    Dictionary_impl::s_instance = d.release();
+  }
+
+  /*
+    Initialize the cost model, but delete it after the dd is initialized.
+    This is because the cost model is needed for the dd initialization, but
+    it must be re-initialized later after the plugins have been initialized.
+    Upgrade process needs heap engine initialized, hence parameter 'true'
+    is passed to the function.
+  */
+  ...
+  bool result = false;
+
+  // Creation of Data Dictionary through current server
+  if (dd_init == enum_dd_init_type::DD_INITIALIZE)
+    result = ::bootstrap::run_bootstrap_thread(
+        nullptr, nullptr, &bootstrap::initialize, SYSTEM_THREAD_DD_INITIALIZE);
+
+  // Creation of INFORMATION_SCHEMA system views.
+  else if (dd_init == enum_dd_init_type::DD_INITIALIZE_SYSTEM_VIEWS)
+    result = ::bootstrap::run_bootstrap_thread(nullptr, nullptr,
+                                               &dd::info_schema::initialize,
+                                               SYSTEM_THREAD_DD_INITIALIZE);
+
+  /*
+    Creation of Dictionary Tables in old Data Directory
+    This function also takes care of normal server restart.
+  */
+  else if (dd_init == enum_dd_init_type::DD_RESTART_OR_UPGRADE)
+    result = ::bootstrap::run_bootstrap_thread(
+        nullptr, nullptr, &upgrade_57::do_pre_checks_and_initialize_dd,
+        SYSTEM_THREAD_DD_INITIALIZE);
+  ...
+  /* Now that the dd is initialized, delete the cost model. */
+  if (cost_constant_inited) delete_optimizer_cost_module();
+
+  return result;
+}
+```
+
+/* 【注】★ 六种模式共用一个入口，靠 `enum_dd_init_type` 分派：
+   `DD_INITIALIZE`（建库）/ `DD_INITIALIZE_SYSTEM_VIEWS` / `DD_RESTART_OR_UPGRADE` /
+   `DD_POPULATE_UPGRADE` / `DD_DELETE` / `DD_UPDATE_I_S_METADATA` /
+   `DD_INITIALIZE_NON_DD_BASED_SYSTEM_VIEWS`。
+   而**每次都是起一个 bootstrap 线程**去执行——因为建 DD 要真的跑 DDL，必须有 THD。 */
+
+### ★ 谁调 `srv_start()`：一条六层调用链
+
+```
+dd::init(...)                            sql/dd/impl/dictionary_impl.cc:104
+  → bootstrap::run_bootstrap_thread()    sql/bootstrap.cc:357
+    → DDSE_dict_init()                   sql/dd/impl/bootstrap/bootstrapper.cc:729/908
+      → hton->ddse_dict_init == innobase_ddse_dict_init
+                                         ha_innodb.cc:5183（绑定）/ :12907（定义）
+        → innobase_init_files()          ha_innodb.cc:5471
+          → srv_start(create)            ha_innodb.cc:5492   ← 唯一调用点
+```
+
+`innobase_init_files()`（`ha_innodb.cc:5471-5496`）：
+
+```cpp
+static int innobase_init_files(dict_init_mode_t dict_init_mode,
+                               List<const Plugin_tablespace> *tablespaces) {
+  DBUG_TRACE;
+
+  ut_ad(dict_init_mode == DICT_INIT_CREATE_FILES ||
+        dict_init_mode == DICT_INIT_CHECK_FILES ||
+        dict_init_mode == DICT_INIT_UPGRADE_57_FILES);
+
+  bool create = (dict_init_mode == DICT_INIT_CREATE_FILES);
+
+  /* Check if the data files exist or not. */
+  dberr_t err =
+      srv_sys_space.check_file_spec(create, MIN_EXPECTED_TABLESPACE_SIZE);
+
+  if (err != DB_SUCCESS) {
+    return innodb_init_abort();
+  }
+
+  srv_is_upgrade_mode = (dict_init_mode == DICT_INIT_UPGRADE_57_FILES);
+
+  /* Start the InnoDB server. */
+  err = srv_start(create);
+
+  if (err != DB_SUCCESS) {
+    return innodb_init_abort();
+  }
+```
+
+/* 【注】★ 关键结论：**`innodb_init()`（hton init）不直接调 `srv_start()`**——
+   它只填 handlerton 并注册 `ddse_dict_init` 回调；`srv_start()` 是由
+   `dd::init()` 经 bootstrap 线程间接触发的，**全树唯一调用点是 `ha_innodb.cc:5492**。
+   这就是"InnoDB 的启动其实嵌在 DD 初始化里"的源码依据。 */
+
 ### 三、数据目录判定与 DD 加载
 
 #### 3.1 判定矩阵：这次启动到底是哪一类

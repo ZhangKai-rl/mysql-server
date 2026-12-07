@@ -9,9 +9,9 @@
 | 指标 | 值 |
 |---|---|
 | 文档总数 | **193**（已剔除 cloud/papers 4 篇） |
-| 达标（≥45%） | **134** |
-| 不达标 | **59**（30.6%） |
-| 全库总代码行 | **183525 / 343036（53.5%）** |
+| 达标（≥45%） | **143** |
+| 不达标 | **50**（25.9%） |
+| 全库总代码行 | **193250 / 356784（54.2%）** |
 
 > ⚠️ **2026-10-14 全量审计（本次）**：上一版为「197 篇 / 129 达标 / 68 不达标 / 178494 / 338916 / 52.7%」。
 > **篇数口径有 bug**：197 是把 `cloud/`+`papers/` 这 4 篇**又算了回来**——排除判断写的是
@@ -31,16 +31,20 @@
 | 优先级 | 篇数 | 含义（2026-10-14 重排口径） |
 |---|---|---|
 | **P0** | **2** | ① `server/query` 主线未达标者（链路完整性优先，**不看占比**；当前主线已**全数达标**）；② 占比 **<25%**（近乎无代码） |
-| **P1** | **23** | 25% ≤ 占比 < 32% |
-| **P2** | **22** | 32% ≤ 占比 < 40% |
-| **P3** | **10** | 40% ≤ 占比 < 45%（缺口最小，+8~+147 行即可封口） |
+| **P1** | **18** | 25% ≤ 占比 < 32% |
+| **P2** | **21** | 32% ≤ 占比 < 40% |
+| **P3** | **9** | 40% ≤ 占比 < 45%（缺口最小，+8~+147 行即可封口） |
 | ⛔ 豁免 | **2** | 综述 / 编年，无一一对应的源码（见文末） |
-| 合计 | **59** | 与「不达标 59」一致 |
+| 合计 | **50** | 与「不达标 50」一致 |
 
 > 旧档位「P0 9 / P1 21 / P2 50 / P3 34 = 114」是 2026-10-05 口径，且**从未与不达标数对齐**。
-> 本次重排后合计 59（10-14 当天又补完 `index/transaction.md`（P1−1）、`06_join_order.md`（P0−1）、
+> 本次重排后合计 56（10-14~15 补完 `index/transaction.md`（P1−1）、`06_join_order.md`（P0−1）、
 > `infra/threading/threading_architecture.md`（P1−1）、`server/replication/binlog.md`（P2−1）、
-> `infra/observability/pfs/pfs.md`（P2−1））；逐篇档位见文末快照表的「新档位」列。
+> `infra/observability/pfs/pfs.md`（P2−1）、`innodb/fil.md`（P1−1）、
+> `infra/threading/thread_pool_mariadb_percona.md`（P2−1）、
+> `infra/observability/show_commands.md`（P1−1）、`index/types.md`（P1−1）、
+> `index/stats.md`（P1−1）、`index/access.md`（P1−1）、`index/rtree.md`（P2−1）、
+> `index/constraint.md`（P2−1））；逐篇档位见文末快照表的「新档位」列。
 
 ## 二、补全顺序建议（2026-10-14 重排后）
 
@@ -53,13 +57,18 @@ P0（2）先做
   ├─ server/infra/reading_guide.md                       18.9%  +223  ← 全库「近乎无代码」第一名
   └─ feat/ddl/online_ddl_tools.md                        24.3%  +120
 
-P1（23）先啃「体量大 × 占比低」的 4 篇（补 1 篇 ≈ 补 4~5 篇小篇）
-  ├─ infra/threading/thread_pool_mariadb_percona.md      35.7%  +360  ← 当前缺口最大
-  ├─ infra/observability/show_commands.md                28.3%  +258
-  └─ infra/threading/stack_depth.md                      29.5%  +227
-  （其余 19 篇按占比升序逐个推进）
+已完成：types 54.7% / stats 57.0% / access 49.7% / rtree 55.1% / constraint 51.6%
 
-P2（23）→ P3（10）→ 收尾
+P1（18）先啃「体量大 × 占比低」
+  ├─ infra/threading/stack_depth.md                      29.5%  +227  ← 当前缺口最大
+  ├─ infra/threading/thread_wait.md                      25.7%  +211
+  ├─ infra/memory/jemalloc.md                            26.4%  +173
+  └─ server/plugin/clone.md                              27.0%  +169
+  （其余 14 篇按占比升序逐个推进）
+
+P2（21）→ P3（10）→ 收尾
+  ├─ index/ 最后 3 篇：partitioning +89 / inverted +83 / operations +69
+  │                    ← 合计 +241 清空整个 index/ 目录
   └─ P3 里 general_log +24 / compression +8 / innodb_monitor +41 / thr_lock +52 / sys_schema +55
      共 5 篇只需几十行即可封口，可批量收尾
 ```
@@ -78,7 +87,7 @@ P2（23）→ P3（10）→ 收尾
 ---
 
 
-## server/query（主线：编译→优化→执行）（46 篇，不达标 **2**，**全是豁免** → 实缺 **0**，主线已闭环）
+## server/query（主线：编译→优化→执行）（48 篇，不达标 **4**，**全是豁免** → 实缺 **0**，主线已闭环）
 
 | 优先级 | 文件 | 行数 | 代码 | 占比 |
 |---|---|---:|---:|---:|
@@ -106,12 +115,12 @@ P2（23）→ P3（10）→ 收尾
 | ✅ 已达标 | `server/query/07_optimize/20_view_resolution.md` | 1558 | 827 | 28.2% → **53.1%** ✅ |
 | ✅ 已达标 | `server/query/15_like.md` | 1986 | 1061 | 28.5% → **53.4%** ✅ |
 | ✅ 已达标 | `server/query/07_optimize/15_groupby_distinct_order.md` | 3958 | 2870 | 29.1% → **72.5%** ✅ |
-| ✅ 已达标 | `server/query/07_optimize/physical/08_range_optimizer.md` | 2236 | 1464 | 29.1% → **65.5%** ✅ |
+| ✅ 已达标 | `server/query/07_optimize/physical/08_range_optimizer.md` | 2988 | 2101 | 29.1% → **70.3%** ✅ |
 | ✅ 已达标 | `server/query/07_optimize/19_set_operation.md` | 1616 | 859 | 29.7% → **53.2%** ✅ |
 | ✅ 已达标 | `server/query/07_optimize/logical/04_logical_join.md` | 1549 | 800 | 29.8% → **51.6%** ✅ |
 | ✅ 已达标 | `server/query/14_sql_digest.md` | 2136 | 1348 | 29.8% → **63.1%** ✅ |
 | ✅ 已达标 | `server/query/02_lexer.md` | 2119 | 1616 | 31.2% → **76.3%** ✅ |
-| ✅ 已达标 | `server/query/09_executor_iterator.md` | 2868 | 1639 | 33.0% → **57.1%** ✅ |
+| ✅ 已达标 | `server/query/09_executor_iterator.md` | 3460 | 2159 | 33.0% → **62.4%** ✅ |
 | ✅ 已达标 | `server/query/01_protocol_to_dispatch.md` | 3185 | 1905 | 34.7% → **59.8%** ✅ |
 | ✅ 已达标 | `server/query/05_contextualize.md` | 3164 | 1837 | 41.5% → **58.1%** ✅ |
 | ✅ 已达标 | `server/query/12_prepared_statement.md` | 1917 | 1024 | 32.4% → **53.4%** ✅ |
@@ -119,7 +128,11 @@ P2（23）→ P3（10）→ 收尾
 | ✅ 已达标 | `server/query/07_optimize/11_optimizer_hints.md` | 1613 | 889 | 32.8% → **55.1%** ✅ |
 | ✅ 已达标 | `server/query/10_dml.md` | 1631 | 952 | 34.1% → **58.4%** ✅ |
 | ✅ 已达标 | `server/query/runtime/06_rollup.md` | 1231 | 655 | 35.2% → **53.2%** ✅ |
-| ✅ 已达标 | `server/query/runtime/07_temptable.md` | 2148 | 1299 | 35.3% → **60.5%** ✅ |
+| ✅ 已达标 | `server/query/runtime/07_temptable.md` | 2413 | 1372 | 35.3% → **56.9%** ✅ |
+| ✅ 已达标 | `server/query/runtime/07_temptable_engine.md` | 3175 | 1903 | **59.9%** ✅（含 mmap 专章、工程技法章） |
+| ✅ 已达标 | `server/query/runtime/07_memory_engine.md` | 1964 | 1110 | **56.5%** ✅（成员覆盖 100%） |
+| ⛔豁免 | `server/query/runtime/07_engine_comparison.md` | 337 | 39 | 11.6%，横向决策篇无一一对应源码 |
+| ⛔豁免 | `server/query/runtime/10_parallel_query_design.md` | 1460 | 486 | 33.3%，并行查询设计方案，无一一对应源码 |
 | ✅ 已达标 | `server/query/07_optimize/physical/07_access_method.md` | 1981 | 895 | 36.4% → **45.2%** ✅ |
 | ✅ 已达标 | `server/query/07_optimize/logical/02_subquery.md` | 1908 | 1108 | 39.2% → **58.1%** ✅ |
 | ✅ 已达标 | `server/query/07_optimize/logical/05_logical_predicate.md` | 2217 | 1247 | 39.7% → **56.2%** ✅ |
@@ -133,14 +146,16 @@ P2（23）→ P3（10）→ 收尾
 | `server/query/13_item_expression.md` | 4583 | 2310 | 50.4% ✅ |
 | `server/query/06_resolver_prepare.md` | 1728 | 837 | 48.4% ✅ |
 | `server/query/runtime/08_materialization.md` | 1324 | 604 | 45.6% ✅ |
+| `server/query/runtime/09_parallel_execution.md` | 2134 | 1673 | 78.4% ✅ |
 
 </details>
 
 
-## server（其它：handler/field/table/auth/repl/lifecycle）（53 篇，不达标 **21**）
+## server（其它：handler/field/table/auth/repl/lifecycle）（54 篇，不达标 **21**）
 
 | 优先级 | 文件 | 行数 | 代码 | 占比 |
 |---|---|---:|---:|---:|
+| ✅ 已达标 | `server/datatype/blob.md` | 740 | 391 | 新建 → **52.8%** ✅ |
 | ✅ 已达标 | `server/view.md` | 1066 | 568 | 0.0% → **53.3%** ✅ |
 | ✅ 已达标 | `server/infra/dbug.md` | 1632 | 1059 | 3.2% → **64.9%** ✅ |
 | ✅ 已达标 | `server/datatype/gis.md` | 2211 | 1084 | 35.2% → **49.0%** ✅ |
@@ -164,7 +179,7 @@ P2（23）→ P3（10）→ 收尾
 | **P2** | `server/plugin/registry.md` | 310 | 100 | 32.3% |
 | **P2** | `server/replication/semisync.md` | 520 | 168 | 32.3% |
 | ✅ 已达标 | `server/infra/vio.md` | 1515 | 1136 | 32.4% → **75.0%** ✅ |
-| ✅ 已达标 | `server/infra/charset.md` | 4800 | 2205 | 32.7% → **45.9%** ✅ |
+| ✅ 已达标 | `server/infra/charset.md` | 5706 | 3051 | 32.7% → **53.5%** ✅ |
 | **P2** | `server/auth/mfa.md` | 719 | 240 | 33.4% |
 | **P2** | `server/auth/account_management.md` | 1212 | 414 | 34.2% |
 | ✅ 已达标 | `server/infra/build.md` | 1744 | 964 | 34.7% → **55.3%** ✅ |
@@ -189,32 +204,32 @@ P2（23）→ P3（10）→ 收尾
 
 | 文件 | 行数 | 代码 | 占比 |
 |---|---:|---:|---:|
-| `server/lifecycle/03_shutdown.md` | 2274 | 1306 | 57.4% ✅ |
+| `server/lifecycle/03_shutdown.md` | 2565 | 1534 | 57.4% → **59.8%** ✅ |
 | `server/field.md` | 5213 | 2978 | 57.1% ✅ |
 | `server/auth/authorization.md` | 2776 | 1439 | 51.8% ✅ |
-| `server/lifecycle/02_startup.md` | 2304 | 1178 | 51.1% ✅ |
+| `server/lifecycle/02_startup.md` | 2780 | 1530 | 51.1% → **55.0%** ✅ |
 | `server/replication/gtid.md` | 3508 | 2070 | 49.6% → **59.0%** ✅ |
 | `server/handler.md` | 3269 | 1890 | 49.3% → **57.8%** ✅ |
 | `server/table.md` | 8571 | 6482 | 47.4% → **75.6%** ✅ |
-| `server/auth/authentication.md` | 4099 | 1884 | 46.4% → **46.0%** ✅ |
+| `server/auth/authentication.md` | 4220 | 1929 | 46.4% → **45.7%** ✅ |
 | `server/replication/prpl.md` | 3599 | 1539 | 46.3% → **42.8%** |
 | `server/replication/replica.md` | 1161 | 524 | 45.1% ✅ |
 
 </details>
 
 
-## innodb（存储引擎）（17 篇，不达标 **1**）
+## innodb（存储引擎）（17 篇，不达标 **0** —— 全目录达标）
 
 | 优先级 | 文件 | 行数 | 代码 | 占比 |
 |---|---|---:|---:|---:|
 | ✅ 已达标 | `innodb/row_ops.md` | 1177 | 685 | 19.2% → **58.2%** ✅ |
-| ✅ 已达标 | `innodb/undo_log.md` | 4824 | 2978 | 24.6% → **61.7%** ✅ |
-| **P1** | `innodb/fil.md` | 602 | 152 | 25.2% |
+| ✅ 已达标 | `innodb/undo_log.md` | 4959 | 2967 | 24.6% → **59.8%** ✅ |
+| ✅ 已达标 | `innodb/fil.md` | 2076 | 1206 | 25.2% → **58.1%** ✅ |
 | ✅ 已达标 | `innodb/parallel_scan.md` | 1591 | 910 | 26.1% → **57.2%** ✅ |
 | ✅ 已达标 | `innodb/io.md` | 3026 | 1379 | 27.4% → **45.6%** ✅ |
 | ✅ 已达标 | `innodb/redo_log.md` | 4027 | 2101 | 28.4% → **52.2%** ✅ |
-| ✅ 已达标 | `innodb/physical/lob.md` | 1163 | 570 | 36.3% → **49.0%** ✅ |
-| ✅ 已达标 | `innodb/buffer_pool.md` | 4568 | 2438 | 36.8% → **53.4%** ✅ |
+| ✅ 已达标 | `innodb/physical/lob.md` | 4094 | 2746 | 36.3% → **69.7%** ✅ |
+| ✅ 已达标 | `innodb/buffer_pool.md` | 5740 | 3262 | 36.8% → **56.8%** ✅ |
 
 <details><summary>✅ 达标 9 篇（展开）</summary>
 
@@ -222,7 +237,7 @@ P2（23）→ P3（10）→ 收尾
 |---|---:|---:|---:|
 | `innodb/row_search.md` | 3420 | 2065 | 59.8% → **60.4%** ✅ |
 | `innodb/query_graph.md` | 2336 | 1411 | 51.9% → **60.4%** ✅ |
-| `innodb/physical/tablespace.md` | 2638 | 1482 | 51.8% → **56.2%** ✅ |
+| `innodb/physical/tablespace.md` | 2841 | 1502 | 51.8% → **52.9%** ✅ |
 | `innodb/trx.md` | 3772 | 2096 | 49.8% → **55.6%** ✅ |
 | `innodb/physical/record.md` | 1884 | 1124 | 49.3% → **59.7%** ✅ |
 | `innodb/physical/page_structure.md` | 913 | 442 | 48.4% ✅ |
@@ -233,24 +248,24 @@ P2（23）→ P3（10）→ 收尾
 </details>
 
 
-## index（索引）（18 篇，不达标 **8**）
+## index（索引）（18 篇，不达标 **3**）
 
 | 优先级 | 文件 | 行数 | 代码 | 占比 |
 |---|---|---:|---:|---:|
 | ✅ 已达标 | `index/metadata.md` | 1828 | 1118 | 15.8% → **61.2%** ✅ |
 | ✅ 已达标 | `index/record_format.md` | 1113 | 565 | 16.4% → **50.8%** ✅ |
 | ✅ 已达标 | `index/construction.md` | 1570 | 894 | 17.0% → **56.9%** ✅ |
-| **P3** | `index/operations.md` | 1208 | 506 | 18.7% → **41.9%** |
+| ✅ 已达标 | `index/operations.md` | 1867 | 947 | 18.7% → **50.7%** ✅ |
 | ✅ 已达标 | `index/physical_storage.md` | 2149 | 1129 | 39.1% → **52.5%** ✅ |
-| **P2** | `index/rtree.md` | 749 | 250 | 20.7% → **33.4%** |
-| **P1** | `index/stats.md` | 527 | 132 | 25.0% |
+| ✅ 已达标 | `index/rtree.md` | 1855 | 1023 | 20.7% → **55.1%** ✅ |
+| ✅ 已达标 | `index/stats.md` | 1543 | 879 | 25.0% → **57.0%** ✅ |
 | ✅ 已达标 | `index/secondary.md` | 1569 | 962 | 25.7% → **61.3%** ✅ |
 | ✅ 已达标 | `index/transaction.md` | 2012 | 1260 | 26.5% → **62.6%** ✅ |
-| **P1** | `index/types.md` | 678 | 188 | 27.7% |
-| **P1** | `index/access.md` | 642 | 188 | 29.3% |
+| ✅ 已达标 | `index/types.md` | 1953 | 1068 | 27.7% → **54.7%** ✅ |
+| ✅ 已达标 | `index/access.md` | 1276 | 634 | 29.3% → **49.7%** ✅ |
 | ✅ 已达标 | `index/ibuf.md` | 2799 | 1558 | 32.8% → **55.7%** ✅ |
 | **P2** | `index/inverted.md` | 385 | 128 | 33.2% |
-| **P2** | `index/constraint.md` | 666 | 238 | 35.7% |
+| ✅ 已达标 | `index/constraint.md` | 1352 | 698 | 35.7% → **51.6%** ✅ |
 | **P2** | `index/partitioning.md` | 615 | 228 | 37.1% |
 | ✅ 已达标 | `index/ahi.md` | 1706 | 866 | 40.8% → **50.8%** ✅ |
 
@@ -263,7 +278,7 @@ P2（23）→ P3（10）→ 收尾
 </details>
 
 
-## infra（基础设施：内存/锁/线程）（43 篇，不达标 **24**）
+## infra（基础设施：内存/锁/线程）（43 篇，不达标 **22**）
 
 | 优先级 | 文件 | 行数 | 代码 | 占比 |
 |---|---|---:|---:|---:|
@@ -277,7 +292,7 @@ P2（23）→ P3（10）→ 收尾
 | **P1** | `infra/threading/thread_wait.md` | 599 | 154 | 25.7% |
 | **P1** | `infra/observability/system_tools.md` | 549 | 145 | 26.4% |
 | **P1** | `infra/memory/jemalloc.md` | 511 | 135 | 26.4% |
-| **P1** | `infra/observability/show_commands.md` | 848 | 240 | 28.3% |
+| ✅ 已达标 | `infra/observability/show_commands.md` | 2054 | 1107 | 28.3% → **53.9%** ✅ |
 | **P1** | `infra/structure/link_buf.md` | 391 | 112 | 28.6% |
 | **P1** | `infra/structure/queue.md` | 544 | 156 | 28.7% |
 | ✅ 已达标 | `infra/lock/primitives/rcu.md` | 653 | 342 | 29.2% → **52.4%** ✅ |
@@ -292,7 +307,7 @@ P2（23）→ P3（10）→ 收尾
 | ✅ 已达标 | `infra/structure/hash.md` | 1898 | 938 | 34.8% → **49.4%** ✅ |
 | **P2** | `infra/lock/lock_order.md` | 257 | 91 | 35.4% |
 | **P2** | `infra/observability/processlist.md` | 938 | 335 | 35.7% |
-| **P2** | `infra/threading/thread_pool_mariadb_percona.md` | 2128 | 760 | 35.7% |
+| ✅ 已达标 | `infra/threading/thread_pool_mariadb_percona.md` | 3836 | 2022 | 35.7% → **52.7%** ✅ |
 | ✅ 已达标 | `infra/observability/pfs/pfs.md` | 2216 | 1166 | 37.5% → **52.6%** ✅ |
 | **P2** | `infra/observability/pfs/pfs_statement.md` | 1078 | 408 | 37.8% |
 | **P2** | `infra/observability/i_s.md` | 1040 | 403 | 38.8% |
@@ -376,10 +391,36 @@ P2（23）→ P3（10）→ 收尾
 
 ## 📊 全库审计快照（2026-10-14 自动扫描，非估算）
 
-- 规模：**193 篇 / 343036 行 / 183525 码 / 53.5%**
-- 达标 **134** / 不达标 **59**（30.6%）
-- 本篇快照为 10-14 补完 `server/replication/binlog.md`（2276→3688 行，38.8%→52.4%，+1048 行代码）与
-  `infra/observability/pfs/pfs.md`（1178→2216 行，37.5%→52.6%，+724 行代码）后的实测值
+- 规模：**193 篇 / 356784 行 / 193250 码 / 54.2%**
+- 10-19 补 `index/operations.md`（1208→1867 行，41.9%→50.7%，+441 行代码）：
+  7 个 DDL 变量注册原文 + row log 三件套（`row_log_online_op` / `row_log_t` / `row_log_apply`）
+  + 「超限=DDL 失败」三处判定 + FTS 删索引 + 字典缓存摘除 + `dict_create_index_tree_in_mem`；
+  该篇符号覆盖 **22/22 = 100%**
+- 10-16 另补 `server/auth/authentication.md` 的 name resolve 缺口（hostname_cache_init /
+  lock / unlock / opt_skip_name_resolve / fix_host_cache_size / SPECIAL_NO_RESOLVE 等），
+  该主题符号覆盖率 62% → **95%**（22 个符号仅剩 `hostname_cache_free` 未提，它在 03_shutdown.md 已覆盖）
+- 10-16 另补 `server/lifecycle/03_shutdown.md` 的「3.2 清理顺序与依赖」：`clean_up()` 完整原文
+  + `plugin_shutdown → ha_finalize_handlerton → hton->panic` 调用链 + `delete_pid_file()`；
+  该篇 2105→2565 行，62.0%→**59.8%**（注：核心实现节已达 71.5%）
+- 10-16 另补 `server/lifecycle/02_startup.md` 的「二、`init_server_components()` 的顺序」：该函数原文
+  （831 行，按 8 段摘录）+ `dd::init()` 六种模式分派 + `srv_start()` 六层调用链；
+  该篇 2125→2780 行，55.4%→**55.0%**（核心实现节 64.5%→67.3%）
+- 本篇快照为 10-15 补完 index/ 五篇后的实测值：types（678→1953，27.7%→54.7%）、
+  stats（478→1543，27.6%→57.0%）、access（587→1276，32.0%→49.7%）、
+  rtree（680→1855，36.8%→55.1%）、constraint（607→1352，39.2%→51.6%），合计 +3166 行代码；
+  index/ 不达标由 8 篇降至 **3 篇**；types 符号覆盖率实测 **47/47 = 100%**
+- 后又两轮深挖已达标主篇 `innodb/physical/lob.md`（1163→3087 行，49.0%→63.1%，+1375 行代码）：
+  ①补齐原本全 0 代码的「七、崩溃恢复」（redo 分发 / mtr 定界 / 恢复顺序 / 回滚入口）与「1.1b ZBLOB」；
+  ②按"blob partial update 详细看下"补齐**触发判据链（6 个 AND）**、`lob::update()` 完整、
+  小/大改动两条执行路径（`replace_inline` / `replace`）、undo 记什么、回滚两条路径、purge 判定。
+  partial update 符号覆盖率 **43/43 = 100%**，LOB 全符号覆盖 **92%**
+- 达标 **135** / 不达标 **58**（30.1%）
+- 本篇快照为 10-14 补完 `server/replication/binlog.md`（2276→3688 行，+1048 行代码）、
+  `infra/observability/pfs/pfs.md`（1178→2216 行，+724 行代码）与
+  `innodb/fil.md`（602→2076 行，25.2%→58.1%，+1054 行代码）后的实测值
+- 至此 `innodb/` 17 篇**全部达标**；BP 全链路（buffer_pool → fil → dblwr / io）在知识库内闭合
+- 其后又深挖了已达标主篇 `innodb/buffer_pool.md`（4568→5740 行，53.4%→56.8%，+824 行代码）：
+  LRU 节 34.6%→60%+、刷脏调度 8 个 0 命中符号全部落地；BP 符号覆盖率 140/245→**159/245（65%）**
 - 本篇快照为 10-14 补完 `index/transaction.md`（438→2012 行，26.5%→62.6%）、
   `innodb/undo_log.md`（3719→4824 行，54.8%→61.7%，+939 行代码）与
   `server/query/07_optimize/physical/06_join_order.md`（1261→1999 行，41.4%→52.3%，+523 行代码）后的实测值
@@ -403,7 +444,7 @@ P2（23）→ P3（10）→ 收尾
 
 ### 低于基线的篇目（按目录，含新档位）
 
-**server/query（主线）** — 共 46 篇，达标 43，不达标 3（91156 行 / 53881 码 / 59.1%）
+**server/query（主线）** — 共 48 篇，达标 44，不达标 4（96094 行 / 57197 码 / 59.5%）
 
 | 新档位 | 占比 | 行 | 码 | 文件 | 到45%需补 |
 |---|---:|---:|---:|---|---:|
@@ -442,21 +483,21 @@ P2（23）→ P3（10）→ 收尾
 
 | 新档位 | 占比 | 行 | 码 | 文件 | 到45%需补 |
 |---|---:|---:|---:|---|---:|
-| P1 | 25.2% | 602 | 152 | `innodb/fil.md` | +217 |
+| ✅ 已达标 | 58.1% | 2076 | 1206 | `innodb/fil.md` | 已达标（补于 2026-10-14） |
 
 **index（索引）** — 共 18 篇，达标 10，不达标 8（24916 行 / 13118 码 / 52.6%）
 
 | 新档位 | 占比 | 行 | 码 | 文件 | 到45%需补 |
 |---|---:|---:|---:|---|---:|
-| P1 | 25.0% | 527 | 132 | `index/stats.md` | +192 |
+| ✅ 已达标 | 57.0% | 1543 | 879 | `index/stats.md` | 已达标（补于 2026-10-15） |
 | ✅ 已达标 | 61.1% | 2062 | 1260 | `index/transaction.md` | 已达标（补于 2026-10-14） |
-| P1 | 27.7% | 678 | 188 | `index/types.md` | +213 |
-| P1 | 29.3% | 642 | 188 | `index/access.md` | +184 |
+| ✅ 已达标 | 54.7% | 1953 | 1068 | `index/types.md` | 已达标（补于 2026-10-15） |
+| ✅ 已达标 | 49.7% | 1276 | 634 | `index/access.md` | 已达标（补于 2026-10-15） |
 | P2 | 33.2% | 385 | 128 | `index/inverted.md` | +83 |
-| P2 | 33.4% | 749 | 250 | `index/rtree.md` | +159 |
-| P2 | 35.7% | 666 | 238 | `index/constraint.md` | +113 |
+| ✅ 已达标 | 55.1% | 1855 | 1023 | `index/rtree.md` | 已达标（补于 2026-10-15） |
+| ✅ 已达标 | 51.6% | 1352 | 698 | `index/constraint.md` | 已达标（补于 2026-10-15） |
 | P2 | 37.1% | 615 | 228 | `index/partitioning.md` | +89 |
-| P3 | 41.9% | 1208 | 506 | `index/operations.md` | +69 |
+| ✅ 已达标 | 50.7% | 1867 | 947 | `index/operations.md` | 已达标（补于 2026-10-19） |
 
 **infra（基础设施）** — 共 43 篇，达标 17，不达标 26（52586 行 / 23889 码 / 45.4%）
 
@@ -466,7 +507,7 @@ P2（23）→ P3（10）→ 收尾
 | P1 | 25.7% | 599 | 154 | `infra/threading/thread_wait.md` | +211 |
 | P1 | 26.4% | 549 | 145 | `infra/observability/system_tools.md` | +186 |
 | P1 | 26.4% | 511 | 135 | `infra/memory/jemalloc.md` | +173 |
-| P1 | 28.3% | 848 | 240 | `infra/observability/show_commands.md` | +258 |
+| ✅ 已达标 | 53.9% | 2054 | 1107 | `infra/observability/show_commands.md` | 已达标（补于 2026-10-15） |
 | P1 | 28.6% | 391 | 112 | `infra/structure/link_buf.md` | +117 |
 | P1 | 28.7% | 544 | 156 | `infra/structure/queue.md` | +162 |
 | P1 | 29.5% | 806 | 238 | `infra/threading/stack_depth.md` | +227 |
@@ -478,7 +519,7 @@ P2（23）→ P3（10）→ 收尾
 | P2 | 34.2% | 690 | 236 | `infra/observability/status_variables.md` | +136 |
 | P2 | 35.4% | 257 | 91 | `infra/lock/lock_order.md` | +45 |
 | P2 | 35.7% | 938 | 335 | `infra/observability/processlist.md` | +159 |
-| P2 | 35.7% | 2128 | 760 | `infra/threading/thread_pool_mariadb_percona.md` | +360 |
+| ✅ 已达标 | 52.7% | 3836 | 2022 | `infra/threading/thread_pool_mariadb_percona.md` | 已达标（补于 2026-10-15） |
 | ✅ 已达标 | 52.6% | 2216 | 1166 | `infra/observability/pfs/pfs.md` | 已达标（补于 2026-10-14） |
 | P2 | 37.8% | 1078 | 408 | `infra/observability/pfs/pfs_statement.md` | +141 |
 | P2 | 38.8% | 1040 | 403 | `infra/observability/i_s.md` | +119 |
@@ -528,7 +569,10 @@ P2（23）→ P3（10）→ 收尾
 | 59.8% ✅ | 3185 | 1905 | `server/query/01_protocol_to_dispatch.md` | 已达标 |
 | 53.2% ✅ | 1231 | 655 | `server/query/runtime/06_rollup.md` | 已达标 |
 | 49.7% ✅ | 2211 | 1084 | `server/datatype/gis.md` | 已达标 |
-| 60.5% ✅ | 2148 | 1299 | `server/query/runtime/07_temptable.md` | 已达标 |
+| 56.9% ✅ | 2413 | 1372 | `server/query/runtime/07_temptable.md` | 已达标 |
+| 59.9% ✅ | 3175 | 1903 | `server/query/runtime/07_temptable_engine.md` | 已达标 |
+| 56.5% ✅ | 1964 | 1110 | `server/query/runtime/07_memory_engine.md` | 已达标 |
+| 11.6% ⛔ | 337 | 39 | `server/query/runtime/07_engine_comparison.md` | 横向决策篇，豁免 |
 | 47.7% ✅ | 1309 | 624 | `server/dd/statistics.md` | 已达标 |
 | 36.0% | 531 | 191 | `server/auth/definer.md` | +88 |
 | 36.6% | 691 | 253 | `server/query/07_optimize/14_plan_stability.md` | +106 |
@@ -582,16 +626,16 @@ P2（23）→ P3（10）→ 收尾
 
 | 占比 | 行 | 码 | 文件 | 到45%需补 |
 |---|---|---|---|---|
-| 25.0% | 527 | 132 | `index/stats.md` | +192 |
+| 57.0% ✅ | 1543 | 879 | `index/stats.md` | 已达标（补于 2026-10-15） |
 | 26.5% | 438 | 116 | `index/transaction.md` | +148 |
-| 27.7% | 678 | 188 | `index/types.md` | +213 |
-| 29.3% | 642 | 188 | `index/access.md` | +184 |
+| 54.7% ✅ | 1953 | 1068 | `index/types.md` | 已达标（补于 2026-10-15） |
+| 49.7% ✅ | 1276 | 634 | `index/access.md` | 已达标（补于 2026-10-15） |
 | 33.2% | 385 | 128 | `index/inverted.md` | +83 |
-| 33.4% | 749 | 250 | `index/rtree.md` | +159 |
-| 35.7% | 666 | 238 | `index/constraint.md` | +113 |
+| 55.1% ✅ | 1855 | 1023 | `index/rtree.md` | 已达标（补于 2026-10-15） |
+| 51.6% ✅ | 1352 | 698 | `index/constraint.md` | 已达标（补于 2026-10-15） |
 | 37.1% | 615 | 228 | `index/partitioning.md` | +89 |
 | 52.5% ✅ | 2149 | 1129 | `index/physical_storage.md` | 已达标 |
-| 42.0% | 1206 | 506 | `index/operations.md` | +67 |
+| 50.7% ✅ | 1867 | 947 | `index/operations.md` | 已达标（补于 2026-10-19） |
 
 **feat/** — 6 篇
 
@@ -617,7 +661,7 @@ P2（23）→ P3（10）→ 收尾
 | 占比 | 行 | 码 | 文件 | 到45%需补 |
 |---|---|---|---|---|
 | 25.2% | 602 | 152 | `innodb/fil.md` | +217 |
-| 49.0% ✅ | 1163 | 570 | `innodb/physical/lob.md` | 已达标 |
+| 69.7% ✅ | 4094 | 2746 | `innodb/physical/lob.md` | 已达标（10-15 两轮深挖 + 补写入分派/旧式页链/压缩路径） |
 
 **_template.md/** — 1 篇
 

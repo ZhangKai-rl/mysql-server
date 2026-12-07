@@ -11,7 +11,7 @@
 - [二、理论基础：两条实现路径与代价来源](#二理论基础两条实现路径与代价来源)
 - [三、入口一：`SHOW PROCESSLIST`（legacy，默认）](#三入口一show-processlistlegacy默认)
 - [四、入口二：`INFORMATION_SCHEMA.PROCESSLIST`（已废弃）](#四入口二information_schemaPROCESSLIST已废弃)
-- [五、入口三：★ `performance_schema.threads`（推荐）](#五入口三-performance_schematextthreads推荐)
+- [五、入口三：★ `performance_schema.threads`（推荐）](#五入口三-performance_schemathreads推荐)
 - [六、入口四：`sys.session` / `sys.processlist`（人工排障首选）](#六入口四syssession--sysprocesslist人工排障首选)
 - [七、★ State 字段体系](#七-state-字段体系)
 - [八、四种入口横向对照](#八四种入口横向对照)

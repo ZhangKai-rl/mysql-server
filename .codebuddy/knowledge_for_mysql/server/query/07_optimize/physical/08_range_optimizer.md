@@ -1314,25 +1314,367 @@ AccessPath *get_key_scans_params(THD *thd, RANGE_OPT_PARAM *param,
 
 ### 4.2 INDEX_SKIP_SCAN（skip scan，`get_best_skip_scan`）
 
-`index_skip_scan_plan.cc:502`。**复合索引第一个 keypart 没有谓词，但后续 keypart 有时**仍能用索引：
+**反直觉的入口**：索引 `(gender, age)`，查询 `WHERE age > 30`，`gender` 一个谓词都没有。按最左前缀原则这个索引"不可用"，但 8.0.13 起它可能出现在 EXPLAIN 的 `key` 列，Extra 显示 `Using index for skip scan`。
 
-```
-索引 (gender, age)，WHERE age > 30（gender 无谓词）
-→ 枚举 gender 的每个 distinct 值，在每个值内做 age>30 的 range 扫描（"跳跃"扫描）
-```
+**"跳过"的到底是什么**：不是无视最左前缀，而是把缺失的前导列**枚举**成等值条件，等价于
 
-适用条件：第一个 keypart 的 NDV 较小（枚举成本可接受）。产出 `INDEX_SKIP_SCAN`。
-
-### 4.3 GROUP_INDEX_SKIP_SCAN（MIN/MAX 优化，`get_best_group_min_max`）
-
-`group_index_skip_scan_plan.cc:996`。**`SELECT MIN(a) FROM t` 可以直接取索引端点**（B-tree 最左/最右叶子），不需要扫全表。
-
-```
-MIN(a) → 索引第一个条目；MAX(a) → 索引最后一个条目
-GROUP BY b 时 → 对每个 b 的分组各取一个端点
+```sql
+SELECT ... FROM t WHERE gender = 'F' AND age > 30
+UNION ALL
+SELECT ... FROM t WHERE gender = 'M' AND age > 30
 ```
 
-产出 `GROUP_INDEX_SKIP_SCAN`。这是"为什么 `MIN/MAX` 走索引极快"的原因。
+跳过的只是**组内的无效行走**：定位到 `(gender='F', age=30)` 之后，不在组内逐行 `ha_index_next` 走到 `gender='M'`，而是直接 `HA_READ_AFTER_KEY` 跳过去。所以收益取决于**组数**而不是行数：前导列 NDV 小 ⇒ 几十次定位换掉百万行扫描；NDV 大 ⇒ 定位次数逼近行数，每次定位都要走一遍 B+ 树，比全扫还贵。这个权衡原样落在 `cost_skip_scan` 里——`num_groups` 是唯一的规模变量。
+
+**适用条件**（源码注释 A~H，与下文的 `cause` 一一对应）：
+
+| 条件 | 内容 | 违反时的 `cause` |
+|---|---|---|
+| A | 复合索引 `I = <A_1..A_k, B_1..B_m, C, D_1..D_n>`；A、D 可空，**B、C 非空** | keypart 状态机 |
+| B | 单表查询 | `not_single_table` |
+| C | 无 GROUP BY、无 SELECT DISTINCT | `has_group_by` / `has_select_distinct` |
+| D | **只引用索引内的列（覆盖索引）** | `query_references_nonkey_column` |
+| E | A 段必须是常量等值（含 `IN`） | `prefix_not_const_equality` |
+| F | 必须是合取（AND 连起来的 OR 组） | `disjuntive_predicate_present` |
+| G | C 段必须**有** range 条件 | `no_range_predicate` |
+| H | D 段谓词允许，但必须与 C 的 range 合取 | `range_predicate_too_complex` |
+
+条件 D 是最硬的约束：8.0.39 的 skip scan **只读索引、不回表**。想在 `SELECT *` 上用，得先有覆盖索引。
+
+**keypart 四段状态机**：函数不"找缺失列"，而是把索引 keypart 从前往后扫一遍，用 `keypart_stage` 记自己走到哪一段：
+
+```cpp
+// sql/range_optimizer/index_skip_scan_plan.cc —— get_best_skip_scan()
+enum {
+  EQUALITY_KEYPART = 0,   // A 段：等值前缀，可以有 k 列
+  SKIPPED_KEYPART = 1,    // B 段：被"跳过"的列（都没有谓词）
+  RANGE_KEYPART = 2,      // C 段：唯一带 range 的列
+  TRAILING_KEYPART = 3    // D 段：range 之后，只可能有谓词
+};
+uint keypart_stage = EQUALITY_KEYPART;
+uint cur_used_key_parts = 0;
+uint part = 0;
+
+// 索引必须是覆盖索引，否则整条路径直接否决
+if (!table->covering_keys.is_set(cur_index)) {
+  cause = "query_references_nonkey_column";
+  goto next_index;
+}
+
+cur_index_range_tree = get_index_range_tree(cur_index, tree, param);
+if (cur_index_range_tree == nullptr) {
+  cause = "disjuntive_predicate_present";
+  goto next_index;
+}
+for (cur_part = cur_index_info->key_part; cur_part != end_part; cur_part++, part++) {
+  SEL_ROOT *cur_range_root = nullptr;
+  if (get_sel_root_for_keypart(cur_part - cur_index_info->key_part,
+                               cur_index_range_tree, &cur_range_root)) {
+    cause = "keypart_in_disjunctive_query";
+    goto next_index;
+  }
+  if (cur_range_root && cur_range_root->type != SEL_ROOT::Type::KEY_RANGE) {
+    cause = "not_a_key_range";
+    goto next_index;
+  }
+  // 本列没有谓词：从 A 段出来 ⇒ 进 B 段；从 C 段出来 ⇒ 进 D 段
+  if (cur_range_root == nullptr) {
+    if (keypart_stage == EQUALITY_KEYPART || keypart_stage == RANGE_KEYPART)
+      keypart_stage++;
+    continue;
+  }
+
+  SEL_ARG *cur_range = cur_range_root->root;
+  if (keypart_stage == EQUALITY_KEYPART) {
+    int field_length = cur_part->store_length;
+    for (cur_range = cur_range->first(); cur_range; cur_range = cur_range->next) {
+      // ★ A 段的每条 SEL_ARG 必须真的退化成"点"：不能有开区间，也不能 min≠max
+      if ((cur_range->min_flag & NO_MIN_RANGE) || (cur_range->max_flag & NO_MAX_RANGE) ||
+          (cur_range->min_flag & NEAR_MIN) || (cur_range->max_flag & NEAR_MAX)) {
+        cause = "prefix_not_const_equality";
+        goto next_index;
+      }
+      // IS NOT NULL 特判：min_value[0]/max_value[0] 非零表示 NULL 标志位，不参与比较
+      if (!(cur_range->maybe_null() && cur_range->min_value[0] && cur_range->max_value[0]) &&
+          memcmp(cur_range->min_value, cur_range->max_value, field_length) != 0) {
+        cause = "prefix_not_const_equality";
+        goto next_index;
+      }
+    }
+    cur_eq_prefix_len += field_length;    // 所有 A 列的 key 拼成一整段 eq_prefix
+    cur_eq_prefix_key_parts++;
+  } else if (keypart_stage == SKIPPED_KEYPART) {
+    // ★ B 段遇到第一个有谓词的列＝C 段：只接受单一区间，多区间会让"组内扫描"失去意义
+    if (cur_range_root->elements > 1) {
+      cause = "range_predicate_too_complex";
+      goto next_index;
+    }
+    cur_range_key_part = cur_part;
+    cur_range_sel_arg = cur_range;
+    cur_used_key_parts = part + 1;        // ★ 只到 C，D 段谓词不参与收缩区间
+    keypart_stage++;
+  }
+}
+if (keypart_stage < RANGE_KEYPART) {      // 一列带 range 的都没找到
+  cause = "no_range_predicate";
+  goto next_index;
+}
+```
+
+三个不显眼但要紧的细节：
+
+1. **B 段可以多列，C 段只有一列**。B 段每列都没有谓词，代码在 `SKIPPED_KEYPART` 分支里只可能进一次（进完就置成 RANGE 段）；到了 C 段之后，`cur_used_key_parts` 定格，D 段的谓词不会把区间收得更紧——它们留到行过滤阶段执行（因为查询是覆盖索引，过滤不产生回表）。
+2. **等值段里的 `IS NULL` 算等值**：`maybe_null() && min_value[0] && max_value[0]` 时不是比较值，而是往 key 里写一个 `0x1` 的开关字节（构造 `EQPrefix` 时同样如此），这样 `A IS NULL` 也能当作枚举出来的一个"值"。
+3. **DESC 列要逆序存**：`eq_prefixes` 的枚举顺序必须与索引顺序一致，所以构造时 `pos = cur_range->is_ascending ? j : num_elements - j - 1`，把降序列的 `IN` 列表倒着放；`next_eq_prefix()` 才能按"从最后一列开始进位"的规则走。
+
+**代价**：`cost_skip_scan` 是这套方法的全部经济学，读完它就理解了"为什么 NDV 小才划算"：
+
+```cpp
+// sql/range_optimizer/index_skip_scan_plan.cc
+void cost_skip_scan(TABLE *table, uint key, uint distinct_key_parts,
+                    ha_rows quick_prefix_records, Cost_estimate *cost_est,
+                    ha_rows *records, Item *where_cond, Opt_trace_object *trace_idx) {
+  ha_rows table_records, skip_scan_records;
+  uint num_groups;
+  rec_per_key_t keys_per_group;
+  const KEY *const index_info = &table->key_info[key];
+  DBUG_TRACE;
+
+  table_records = table->file->stats.records;
+  // ★ A 段有等值谓词时只统计这些前缀范围内的行；否则等于全表
+  if (quick_prefix_records == HA_POS_ERROR)
+    skip_scan_records = table_records;
+  else
+    skip_scan_records = quick_prefix_records;
+
+  /* Compute the number of keys in a group. */
+  // ★ 组大小 = 统计信息里的 records_per_key(distinct_key_parts - 1)，
+  //   即"前 B 段最后一列"的每键平均行数；没有统计就用启发式猜
+  if (index_info->has_records_per_key(distinct_key_parts - 1)) {
+    keys_per_group = index_info->records_per_key(distinct_key_parts - 1);
+    assert(keys_per_group >= 0);
+  } else
+    keys_per_group = guess_rec_per_key(table, index_info, distinct_key_parts);
+
+  // ★ 组数 = 行数 / 组大小 + 1（+1 是"最后一组不满"的余量）
+  num_groups = (uint)(skip_scan_records / keys_per_group) + 1;
+  num_groups = std::max(num_groups, 1U);
+
+  /* Calculate filtering effect for the range condition */
+  {
+    rec_per_key_t keys_per_range;
+    table_map used_tables = 0;
+    char buf[MAX_FIELDS / 8];
+    my_bitmap_map *bitbuf = static_cast<my_bitmap_map *>(static_cast<void *>(&buf));
+    MY_BITMAP ignored_fields;
+    bitmap_init(&ignored_fields, bitbuf, table->s->fields);
+    bitmap_set_all(&ignored_fields);
+    // ★ 只让 C 列的条件参与选择率计算，其它列全部标记为 ignored
+    bitmap_clear_bit(&ignored_fields,
+                     index_info->key_part[distinct_key_parts].field->field_index());
+
+    /* Compute the number of records per group for the range. */
+    if (index_info->has_records_per_key(distinct_key_parts))
+      keys_per_range = index_info->records_per_key(distinct_key_parts);
+    else
+      keys_per_range = guess_rec_per_key(table, index_info, distinct_key_parts + 1);
+
+    // ★ 传给 get_cond_filter_default_probability 的"最大不同值数"：
+    //   组内可枚举的值 = 组大小 / 每个 C 值平均行数
+    double max_distinct_values = max(
+        1.0, static_cast<double>(uint(keys_per_group) / uint(keys_per_range)));
+    float filtering_effect = where_cond->get_filtering_effect(
+        current_thd, table->pos_in_table_list->map(), used_tables,
+        &ignored_fields, max_distinct_values);
+    *records = max(ha_rows(1), ha_rows(skip_scan_records * filtering_effect));
+  }
+
+  /* Estimate IO cost. */
+  // ★ IO 的"扫描次数"参数是 num_groups（不是行数），输出行数是 *records
+  const Cost_model_table *const cost_model = table->cost_model();
+  Cost_estimate cost_skip_scan = table->file->index_scan_cost(key, num_groups, *records);
+
+  /* CPU cost*/
+  const double tree_height = table_records == 0 ? 1.0 : ceil(log2(double(table_records)));
+  const double tree_traversal_cost = cost_model->key_compare_cost(tree_height);
+  /* Number of re-positions happens twice per group. */
+  trace_idx->add("tree_travel_cost", tree_traversal_cost).add("num_groups", num_groups);
+  // ★ 每组两次定位：一次"跳到组首"，一次"定位 C 段区间起点"
+  const double cpu_cost =
+      tree_traversal_cost * num_groups * 2 +
+      cost_model->row_evaluate_cost(static_cast<double>(*records)) +
+      cost_model->key_compare_cost(static_cast<double>(*records));
+  cost_skip_scan.add_cpu(cpu_cost);
+
+  *cost_est = cost_skip_scan;
+}
+```
+
+四个结论：
+
+- **成本随 `num_groups` 线性增长，随表大小对数量级不敏感**：这就是"前导列低基数才好用"的量化解释。`num_groups ≈ NDV(B)`，NDV 上千时，光是两组一次树定位就能吃掉全表扫描省下的 IO。
+- **`num_groups` 与 `records` 是两件事**：`num_groups` 决定 IO 与树定位CPU，`records` 决定行求值CPU与输出行数。把 `records` 压小（C 段选择率高）不会减少定位次数——它只减少每组返回的行，所以"选择性极好但组数极多"仍然可能输给全扫。
+- **两项统计假设**：`records_per_key` 是均匀分布假设，倾斜数据（某一组占 90% 行）会让 `keys_per_group` 严重失真；`get_filtering_effect` 又只在看不到直方图时退化成"最大不同值数"的启发式。两者叠加就是 skip scan 在倾斜表上"看着该用却不用 / 用错了很慢"的根源。
+- **比较方式**：`cur_read_cost < best_read_cost - cur_read_cost * DBL_EPSILON`——用相对 epsilon 而不是绝对相等，避免 `double` 尾差把真正的更优解判成"持平"。
+
+**产出与观测**：落成 `AccessPath::INDEX_SKIP_SCAN`，参数装进 `IndexSkipScanParameters`（`eq_prefix*` / `min_range_key` / `max_range_key` / `min_search_key` / `max_search_key` / `range_cond_flag` / `range_key_len`）。执行器怎么用这些拼 key、怎么跳组，见 [`../../09_executor_iterator.md`](../../09_executor_iterator.md) 2.2 节。优化期观测走 `optimizer_trace` 的 `skip_scan_range` 节点：每个候选索引一棵 `potential_skip_scan_indexes` 子对象，被否决时带 `cause`，被选中时给 `rows` / `cost` / `tree_travel_cost` / `num_groups`。开关是 `optimizer_switch='skip_scan=on'`（默认开），hint 是 `SKIP_SCAN` / `NO_SKIP_SCAN`。版本：8.0.13，[WL#11322](https://dev.mysql.com/worklog/task/?id=11322)，源自 Facebook 的 Bug#88103 补丁；8.0.39 未放宽"必须覆盖索引"这条限制。
+
+### 4.3 GROUP_INDEX_SKIP_SCAN（松索引扫描与 MIN/MAX 端点，`get_best_group_min_max`）
+
+**它解决的是另一类问题**：GROUP BY / DISTINCT 的"每组只出一条"，以及分组聚合的"每组只取端点"。和 4.2 的一句话区别：4.2 枚举完前缀**仍要扫 C 段全部行**，4.3 是**每组只读一个端点、中间的行根本不读**。
+
+```
+索引 (a, b, c)
+SELECT a, MIN(c) FROM t GROUP BY a
+→ 每个 a 只读两条（B+ 树该 a 段的第一个和最后一个 c），中间全部跳过
+```
+
+**四段划分**（源码注释的条件组 GA/SA/WA/B 归并成一句话）：
+
+```
+索引 I = <A_1..A_k, B_1..B_m, C, D_1..D_n>
+        └─ group prefix ─┘└─ infix ─┘  └ C ┘
+A 段：GROUP BY / DISTINCT 的列，必须是索引前缀且顺序一致
+B 段：infix —— 有等值谓词但不参与分组的列
+C 段：MIN/MAX 的参数列
+```
+
+| 判据 | 内容 | 违反时的 `cause` |
+|---|---|---|
+| 单表、无 ROLLUP | `join->primary_tables == 1`、`olap != ROLLUP_TYPE` | `not_single_table` / `rollup` |
+| 覆盖索引 | 只读索引；带 PK 追加的引擎还要逐列确认 | `not_covering` |
+| 分组列 | 必须是索引前缀，顺序一致，且不能是表达式 | `group_attribute_not_prefix_in_index` / `group_field_is_expression` |
+| 聚合 | 只允许 MIN/MAX；或 indexed agg distinct（COUNT/SUM/AVG DISTINCT），二者不能并存 | `not_applicable_aggregate_function` / `have_both_agg_distinct_and_min_max` |
+| 方向 | 不支持 `ORDER_DESC` | `cannot_do_reverse_ordering` |
+
+注意两种"MIN/MAX"不是一回事：**不带 GROUP BY 的单表 `SELECT MIN(a)`** 走的是 `optimize_aggregated_query`（优化期直接读索引端点、把整个 JOIN 消掉，见 [`../15_groupby_distinct_order.md`](../15_groupby_distinct_order.md) 2.5 节）；这里说的是**带 GROUP BY 的分组 MIN/MAX**，每组都要单独定位端点，必须走执行器。
+
+**代价**：`cost_group_min_max` 比 4.2 多了一层"块内重叠"的估计，因为每个组的两端可能落在不同页上：
+
+```cpp
+// sql/range_optimizer/group_index_skip_scan_plan.cc
+static void cost_group_min_max(TABLE *table, uint key, uint used_key_parts,
+                               uint group_key_parts, SEL_TREE *range_tree,
+                               ha_rows quick_prefix_records, bool have_min,
+                               bool have_max, uint infix_factor,
+                               Cost_estimate *cost_est, ha_rows *records,
+                               bool single_group) {
+  ha_rows table_records;
+  uint num_groups;
+  uint num_blocks;
+  uint keys_per_block;
+  rec_per_key_t keys_per_group;
+  double p_overlap; /* Probability that a sub-group overlaps two blocks. */
+  double quick_prefix_selectivity;
+  double io_blocks;  // Number of blocks to read from table
+  DBUG_TRACE;
+  assert(cost_est->is_zero());
+
+  const KEY *const index_info = &table->key_info[key];
+  table_records = table->file->stats.records;
+  // ★ 一个索引页能放多少条索引项：页大小一半（另半页留给其它）+ 主键/引用长度
+  keys_per_block = (table->file->stats.block_size / 2 /
+                        (index_info->key_length + table->file->ref_length) + 1);
+  num_blocks = (uint)(table_records / keys_per_block) + 1;
+
+  /* Compute the number of keys in a group. */
+  if (index_info->has_records_per_key(group_key_parts - 1))
+    keys_per_group = index_info->records_per_key(group_key_parts - 1);
+  else
+    keys_per_group = guess_rec_per_key(table, index_info, group_key_parts);
+
+  if (single_group)
+    // ★ 优化期已判定"只有一组"（如 GROUP BY 常量 / 无 GROUP BY 的 DISTINCT）
+    num_groups = 1;
+  else {
+    num_groups = (uint)(table_records / keys_per_group) + 1;
+
+    /* Apply the selectivity of the quick select for group prefixes. */
+    // ★ A 段自身带了 range 谓词时，组数按前缀选择率等比缩小
+    if (range_tree && (quick_prefix_records != HA_POS_ERROR)) {
+      quick_prefix_selectivity =
+          (double)quick_prefix_records / (double)table_records;
+      num_groups = (uint)rint(num_groups * quick_prefix_selectivity);
+      num_groups = std::max(num_groups, 1U);
+    }
+  }
+
+  if (used_key_parts > group_key_parts) {
+    // Average number of keys in sub-groups formed by a key infixes
+    rec_per_key_t keys_in_subgroup;
+    if (index_info->has_records_per_key(used_key_parts - 1))
+      keys_in_subgroup = index_info->records_per_key(used_key_parts - 1);
+    else {
+      keys_in_subgroup = guess_rec_per_key(table, index_info, used_key_parts);
+      keys_in_subgroup = std::min(keys_in_subgroup, keys_per_group);
+    }
+
+    // ★ B 段等值条件把组切成子组；子组两端跨页的概率决定要多读几页
+    keys_in_subgroup = keys_in_subgroup * infix_factor;
+    if (keys_in_subgroup >= keys_per_block) /* If a subgroup is bigger than */
+      p_overlap = 1.0; /* a block, it will overlap at least two blocks. */
+    else {
+      double blocks_per_group = (double)num_blocks / (double)num_groups;
+      p_overlap = (blocks_per_group * (keys_in_subgroup - 1)) / keys_per_group;
+      p_overlap = min(p_overlap, 1.0);
+    }
+    // ★ 每组读 1 页，加上"跨页多读一页"的期望；上限是全索引
+    io_blocks = min<double>(num_groups * (1 + p_overlap), num_blocks);
+  } else
+    // ★ 无 infix：组比页大时每组一页；MIN+MAX 要两端 ⇒ 多一页；组比页小时退回全索引扫
+    io_blocks = (keys_per_group > keys_per_block)
+                    ? (have_min && have_max) ? (double)(num_groups + 1)
+                                             : (double)num_groups
+                    : (double)num_blocks;
+
+  /*
+    Estimate IO cost.
+  */
+  const Cost_model_table *const cost_model = table->cost_model();
+  cost_est->add_io(cost_model->page_read_cost_index(key, io_blocks));
+
+  /* Infix factor increases the number of groups (rows) examined. */
+  // ★ infix 各列 range 数的乘积：每一组都要重复走这么多遍
+  num_groups *= infix_factor;
+  /*
+    CPU cost must be comparable to that of an index scan as computed
+    in test_quick_select(). When the groups are small,
+    e.g. for a unique index, using index scan will be cheaper since it
+    reads the next record without having to re-position to it on every
+    group. To make the CPU cost reflect this, we estimate the CPU cost
+    as the sum of:
+    1. Cost for evaluating the condition (similarly as for index scan).
+    2. Cost for navigating the index structure (assuming a b-tree).
+       Note: We only add the cost for one comparison per block. For a
+             b-tree the number of comparisons will be larger.
+       TODO: This cost should be provided by the storage engine.
+  */
+  if (keys_per_block <= 1) {
+    // Only one key per block? A *very* high tree.
+    cost_est->add_cpu(std::numeric_limits<double>::max());
+  } else {
+    const double tree_height =
+        table_records == 0
+            ? 1.0
+            : ceil(log(double(table_records)) / log(double(keys_per_block)));
+    const double tree_traversal_cost = cost_model->key_compare_cost(tree_height);
+    // ★ 每组：一次树定位 + 一次行求值
+    const double cpu_cost =
+        num_groups * (tree_traversal_cost + cost_model->row_evaluate_cost(1.0));
+    cost_est->add_cpu(cpu_cost);
+  }
+  *records = num_groups;
+}
+```
+
+四个结论：
+
+- **I/O 从"行数"降到"组数"**：`io_blocks` 的三种形态都在 `num_groups`、`num_blocks` 量级，与 `table_records` 只通过对数（树高）相关。这就是 `GROUP BY` + `MIN/MAX` 在百万行表上仍能秒回的原因。
+- **"组小于一页"是硬退化点**：`keys_per_group <= keys_per_block` 时 `io_blocks = num_blocks`，即"每组一页"假设不成立，代价直接等于全索引扫描。此时优化器多半会选普通 range/index scan——**组太小的表上松索引扫描没有收益**，因为定位开销大于顺序读。
+- **`infix_factor` 是乘法放大**：B 段每多一个 `IN` 列，组内要重复走的产品就多一层。`append_next_infix()` 在执行期原样按这个笛卡尔积枚举。
+- **`MIN+MAX` 多读一页**：一组只有一个端点时读一页就够；同时要 MIN 和 MAX 时两端可能不在同一页，`num_groups + 1` 就是在给"最后一页"和"跨页"留余量。
+
+**执行期**：落成 `AccessPath::GROUP_INDEX_SKIP_SCAN`，参数装进 `GroupIndexSkipScanParameters`。`GroupIndexSkipScanIterator` 如何"跳组"、如何只取端点、infix 如何进位，见 [`../../09_executor_iterator.md`](../../09_executor_iterator.md) 2.2 节；优化期它在 `test_quick_select` 里的调用次序（`group min/max → skip scan → 单索引 range → ROR-intersect → index merge union`）见本章 1.2 的主流程。
 
 ### 4.4 ROWID_INTERSECTION（ROR-intersection，`get_best_ror_intersect`）
 
@@ -1435,49 +1777,459 @@ cost->add_io(cost_model->page_read_cost(busy_blocks));
 
 ### 4.5 ROWID_UNION（ROR-union，`get_ror_union_path`）
 
-`range_optimizer.cc:837`（旧资料写 952 是错的）。**多个 OR 分支各取 rowid，取并集**：
+**它解决的场景**：`WHERE a=1 OR b=2`，两个分支各自有索引、且各自都能"按 rowid 顺序输出"。与其先各自扫、再排序去重（4.6），不如**多路归并**——堆顶取最小的 rowid、回表、再取下一个，天然有序，一次扫完。
 
-```cpp
-// 对每个 OR 分支：复用 get_best_ror_intersect 求该分支最优计划（可为多索引交集）
-for (tree_it : imerge->trees) {
-  *cur_roru_plan = get_best_ror_intersect(..., *tree_it, ...);
-  roru_index_cost += (*cur_roru_plan)->cost;                    // 累加索引扫描代价
-  roru_total_records += (*cur_roru_plan)->num_output_rows();
-  roru_intersect_part *= (*cur_roru_plan)->num_output_rows() / stats.records;  // 去重率累乘
-}
-roru_total_records -= roru_intersect_part * stats.records;      // 扣掉全体重叠项
-// 总代价 = 回表 + 索引扫描和 + 优先级队列去重
-roru_total_cost = sweep_cost + roru_index_cost
-                + key_compare_cost(roru_total_records * log2(n_scans));
+**调用点只有两个**，都在 `get_best_disjunct_quick` 里：
+
+1. `all_scans_rors == true` 时**提前返回**——此时 ROR-union 必然比 sort-union 便宜（不用排序，去重靠堆），直接建 `ROWID_UNION`；
+2. 主流程末尾（sort-union 建完之后）再试一次，用 `imerge_path->cost < ror_union_path->cost` 二选一。
+
+**代价三段**（函数头注释的公式）：
+
+```
+cost(index_union_scan) = Σ cost(index_only_scan_i)      -- 各分支的索引扫描
+                       + queue_use_cost(rowid_len, n)   -- 优先级队列 n 路归并
+                       + cost_of_row_retrieval          -- 按 rowid 回表（sweep）
 ```
 
-**去重率公式**（展开后）：`total = SUM(rows_i) - table_rows * PROD(rows_i / table_rows)`——即容斥原理的**第一层近似**（只扣"全体共同"一项，交叉项用非相关性假设替代）。代码注释（`range_optimizer.cc:896`）说明前提是"各分支不共享 keypart"。
+**完整源码**（`sql/range_optimizer/range_optimizer.cc`）：
 
-**去重代价**：ROR-Union 运行时用大小为 `n_scans` 的**最小堆多路归并**去重，比较次数 `total_records * log2(n)`，代价 `key_compare_cost(...)`。`ROWID_UNION` 的孩子可以是 `ROWID_INTERSECTION`（`(a=1 AND b=2) OR (c=3)` 这种混合）。
+```cpp
+static AccessPath *get_ror_union_path(
+    THD *thd, RANGE_OPT_PARAM *param, TABLE *table,
+    bool index_merge_intersect_allowed, const MY_BITMAP *needed_fields,
+    SEL_IMERGE *imerge, const double read_cost, bool force_index_merge,
+    Bounds_checked_array<AccessPath *> roru_read_plans,
+    AccessPath **range_scans, Opt_trace_object *trace_best_disjunct) {
+  double roru_index_cost = 0.0;
+  ha_rows roru_total_records = 0;
+
+  /* Find 'best' ROR scan for each of trees in disjunction */
+  // ★ roru_intersect_part 会连乘出 "所有分支同时命中" 的概率
+  double roru_intersect_part = 1.0;
+  {
+    Opt_trace_context *const trace = &thd->opt_trace;
+    Opt_trace_array trace_analyze_ror(trace, "analyzing_roworder_scans");
+    AccessPath **cur_child = range_scans;
+    AccessPath **cur_roru_plan = &roru_read_plans[0];
+    for (auto tree_it = imerge->trees.begin(); tree_it != imerge->trees.end();
+         tree_it++, cur_child++, cur_roru_plan++) {
+      Opt_trace_object path(trace);
+      if (unlikely(trace->is_started()))
+        trace_basic_info(thd, *cur_child, param, &path);
+
+      const auto &child_param = (*cur_child)->index_range_scan();
+
+      /*
+        Assume the best ROR scan is the one that has cheapest
+        full-row-retrieval scan cost.
+        Also accumulate index_only scan costs as we'll need them to
+        calculate overall index_intersection cost.
+      */
+      // ★ 给"这一分支"设一个回表代价上限：分支若要走交集，交集的回表不能贵过它
+      double scan_cost = 0.0;
+      if (child_param.can_be_used_for_ror) {
+        /* Ok, we have index_only cost, now get full rows scan cost */
+        scan_cost = table->file
+                        ->read_cost(child_param.index, 1,
+                                    (*cur_child)->num_output_rows())
+                        .total_cost();
+        scan_cost += table->cost_model()->row_evaluate_cost(
+            (*cur_child)->num_output_rows());
+      } else
+        scan_cost = read_cost;
+
+      AccessPath *prev_plan = *cur_child;
+      // ★ 每个 OR 分支内部还能是 "多索引交集"（如 (a=1 AND b=2) OR (c=3)）
+      if (!(*cur_roru_plan = get_best_ror_intersect(
+                thd, param, table, index_merge_intersect_allowed, *tree_it,
+                needed_fields, scan_cost,
+                /*force_index_merge_result=*/false, /*reuse_handler=*/false))) {
+        if (child_param.can_be_used_for_ror)
+          *cur_roru_plan = prev_plan;   // 交集不划算 → 退回该分支的单索引 ROR 扫描
+        else
+          return nullptr;               // 该分支连 ROR 都做不到 → 整体无法 ROR-union
+      }
+      roru_index_cost += (*cur_roru_plan)->cost;
+      roru_total_records += (*cur_roru_plan)->num_output_rows();
+      roru_intersect_part *=
+          (*cur_roru_plan)->num_output_rows() / table->file->stats.records;
+    }
+  }
+
+  /*
+    rows to retrieve=
+      SUM(rows_in_scan_i) - table_rows * PROD(rows_in_scan_i / table_rows).
+    This is valid because index_merge construction guarantees that conditions
+    in disjunction do not share key parts.
+  */
+  // ★ 容斥的"第一层"：只扣掉"所有分支都命中"的那部分
+  roru_total_records -=
+      static_cast<ha_rows>(roru_intersect_part * table->file->stats.records);
+  /* ok, got a ROR read plan for each of the disjuncts
+    Calculate cost:
+    cost(index_union_scan(scan_1, ... scan_n)) =
+      SUM_i(cost_of_index_only_scan(scan_i)) +
+      queue_use_cost(rowid_len, n) +
+      cost_of_row_retrieval
+    See get_merge_buffers_cost function for queue_use_cost formula derivation.
+  */
+  double roru_total_cost;
+  {
+    JOIN *join = param->query_block->join;
+    const bool is_interrupted = join && join->tables != 1;
+    Cost_estimate sweep_cost;
+    // ★ 回表：把 total_records 个 rowid 当随机点，算命中多少页（见 4.4.3）
+    get_sweep_read_cost(table, roru_total_records, is_interrupted, &sweep_cost);
+    roru_total_cost = sweep_cost.total_cost();
+    roru_total_cost += roru_index_cost;
+    // ★ 堆归并：n 路堆，每条记录约 log2(n) 次 key 比较
+    roru_total_cost += table->cost_model()->key_compare_cost(
+        rows2double(roru_total_records) * std::log2(roru_read_plans.size()));
+  }
+
+  trace_best_disjunct->add("index_roworder_union_cost", roru_total_cost)
+      .add("members", roru_read_plans.size());
+  if (roru_total_cost < read_cost || force_index_merge) {
+    trace_best_disjunct->add("chosen", true);
+
+    auto *children = new (param->return_mem_root)
+        Mem_root_array<AccessPath *>(param->return_mem_root);
+    children->reserve(roru_read_plans.size());
+    for (AccessPath *child : roru_read_plans) {
+      // NOTE: This overwrites parameters in paths that may be used
+      // for something else, but since we've already decided that
+      // we are to choose a ROR union, it doesn't matter. If we are
+      // to keep multiple candidates around, we need to clone the
+      // AccessPaths here.
+      // ★★ 改写孩子：要求"按 rowid 序输出"，且交集只取 rowid 不回表
+      switch (child->type) {
+        case AccessPath::INDEX_RANGE_SCAN:
+          child->index_range_scan().need_rows_in_rowid_order = true;
+          break;
+        case AccessPath::ROWID_INTERSECTION:
+          child->rowid_intersection().need_rows_in_rowid_order = true;
+          child->rowid_intersection().retrieve_full_rows = false;
+          break;
+        default:
+          assert(false);
+      }
+      children->push_back(child);
+    }
+    AccessPath *path = new (param->return_mem_root) AccessPath;
+    path->type = AccessPath::ROWID_UNION;
+    path->cost = roru_total_cost;
+    path->set_num_output_rows(roru_total_records);
+    path->rowid_union().table = table;
+    path->rowid_union().children = children;
+    path->rowid_union().forced_by_hint = force_index_merge;
+    return path;
+  }
+  return nullptr;
+}
+```
+
+**四个必须理解的细节**：
+
+1. **`scan_cost` 是"分支预算"，不是分支代价**。它只用来给 `get_best_ror_intersect` 一个上界：如果该分支的多索引交集回表后比"单索引全行读"还贵，交集就不值得，函数返回 null，代码退回 `prev_plan`。这一步让 `(a=1 AND b=2) OR (c=3)` 里"前一个分支用交集、后一个分支用单索引"成为可能。
+2. **行数用容斥的截断式**：`SUM(rows_i) - table_rows * Π(rows_i/table_rows)`。只有在"各分支不共享 keypart"（`SEL_IMERGE` 构造时保证）且各分支独立的假设下才成立；三个以上分支时，两两交叉项被整体忽略，属于**低估重叠**（行数偏大）。这也是 ROR-union 与 sort-union 行数口径不同的根源（后者根本不扣）。
+3. **`need_rows_in_rowid_order` + `retrieve_full_rows=false` 是"契约改写"**：执行器侧的 `RowIDUnionIterator` 要求每个孩子按 rowid 升序、且**只给 rowid 不给整行**（回表由 union 自己统一做，避免重复回表）。这正是 [`../../09_executor_iterator.md`](../../09_executor_iterator.md) 2.3 里那三种迭代器的构造前提。
+4. **只有 ASC**：`ORDER_DESC` 在 `test_quick_select` 就被挡掉（`interesting_order != ORDER_DESC` 才进 index merge 分支），`SQLCOM_DELETE` 也被挡住（同一 handler 上不能同时开多个索引扫描 + 删行）。
+
+**与 sort-union 的关系**：不是"哪个更好"的对称选择，而是有优先级的——只要**所有分支都能 ROR**，ROR-union 就一定比 sort-union 便宜（省掉 `Unique` 的建树/落盘），所以在 `get_best_disjunct_quick` 开头直接返回；只有当部分分支不能 ROR 时，才先建 sort-union，末尾再拿两个候选比一次代价。
+
+**观测**：`optimizer_trace` 里 `analyzing_index_merge_union` → `indexes_to_merge_in_rowid_order`（每个分支的候选）、`analyzing_roworder_scans`（每个分支最终选中的交集/扫描）、`index_roworder_union_cost` 与 `members`；选中时 `chosen: true`。
 
 ### 4.6 INDEX_MERGE（sort-union，`get_best_disjunct_quick`）
 
-`range_optimizer.cc:1038`（旧资料写 1203 是错的）。当各 OR 分支**不能按 rowid 顺序输出**时，退化为"先排序 rowid 再归并"（sort-union）。产出 `INDEX_MERGE`。
-
-代价累加：
+**输入从哪来**：`WHERE a=1 OR b=2` 走 `tree_or()`。若两个分支的 range 落在**同一个索引的同一个 keypart** 上，`sel_trees_can_be_ored()` 为真，`key_or()` 直接并成一棵 `SEL_ROOT`（仍是普通 range 扫描，谈不上 merge）；否则两棵树无法合并，`tree_or()` 就把它们塞进 `SEL_IMERGE::trees`：
 
 ```cpp
-for (tree_it : imerge->trees) {
-  *cur_child = get_key_scans_params(...);      // 每分支最优单索引 range
-  imerge_cost += (*cur_child)->cost;           // 累加索引扫描代价
-  non_cpk_scan_records += (*cur_child)->num_output_rows();   // 非 CPK 行数
+// sql/range_optimizer/tree.cc —— tree_or()
+if (sel_trees_can_be_ored(tree1, tree2, param)) {
+  for (uint idx = 0; idx < param->keys; idx++) {       // 同索引同 keypart：并成一棵
+    SEL_ROOT *new_key = key_or(param, tree1->release_key(idx), tree2->release_key(idx));
+    ...
+  }
+} else {
+  /* ok, two trees have KEY type but cannot be used without index merge */
+  SEL_IMERGE *merge;
+  if (!(result = new (param->temp_mem_root) SEL_TREE(...)) ||
+      !(merge = new (param->temp_mem_root) SEL_IMERGE(param->temp_mem_root)) ||
+      result->merges.push_back(merge) || merge->or_sel_tree(tree1) ||
+      merge->or_sel_tree(tree2))
+    result = nullptr;
+  ...
 }
-// 回表（只对非 CPK 行）+ Unique 去重
-get_sweep_read_cost(table, non_cpk_scan_records, ..., &sweep_cost);
-imerge_cost += sweep_cost;
-imerge_cost += Unique::get_use_cost(non_cpk_scan_records, ref_length, sortbuff_size, cost_model);
-// 输出行数：不扣重叠项！
-imerge_path->set_num_output_rows(min(non_cpk + cpk, stats.records));
 ```
 
-**`Unique::get_use_cost`**（`sql/uniques.cc:572`）：内存 RB-tree 建树（每插入约 `2*log2(n)` 次比较，代价 `key_compare_cost`）+ 元素溢出内存时写树到磁盘（`disk_seek_base_cost`）+ 多路归并 + 读回结果。
+判据 `sel_trees_can_be_ored()` 只有一条：两棵树有公共索引，且该索引上两棵树的 `SEL_ROOT::root->part` 相同（同一 keypart）。**这就是"index merge 只处理不同 keypart 的 OR"的出处**——同 keypart 的 OR 已经在 `key_or` 里变成一个多区间 `SEL_ROOT` 了。
 
-> ⚠️ **Sort-Union 与 ROR-Union 的关键区别**：Sort-Union **不算去重率**——输出行数 = `min(Σ分支行数, 表行数)`，只把各分支行数直接相加兜底到表行数，**不扣重叠项**；而 ROR-Union 显式扣了 `PROD` 重叠项。后果：Sort-Union 的 rows 估计偏悲观（高估），回表代价也按未去重的 `non_cpk_scan_records` 算。
+**代价三段**（函数头注释，也是理解整个函数的框架）：
+
+```
+index_merge_cost = cost(index_reads)          -- ① 各分支 index-only / CPK 扫描
+                 + cost(rowid_to_row_scan)    -- ② 非 CPK 分支按 rowid 回表
+                 + cost(unique_use)           -- ③ Unique 去重（sort-union 才有）
+```
+
+**分流规则**（先看结论再看代码）：
+
+| 情形 | 走哪条 |
+|---|---|
+| 任一分支比全表还贵 / Σ代价已超全表 / 分支行数之和 ≥ 表行数 | 直接放弃（除非 hint 强制） |
+| **所有分支都能 ROR** | 提前返回 ROR-union（4.5），连 sort-union 都不建 |
+| 有分支带 DESC keypart | 该分支不能进 merge（`can_be_used_for_imerge=false`） |
+| 其余 | 建 sort-union；末尾若所有分支"至少有一个 ROR 扫描"，再和 ROR-union 比一次 |
+
+**完整源码**（`sql/range_optimizer/range_optimizer.cc`）：
+
+```cpp
+static AccessPath *get_best_disjunct_quick(
+    THD *thd, RANGE_OPT_PARAM *param, TABLE *table,
+    bool index_merge_union_allowed, bool index_merge_sort_union_allowed,
+    bool index_merge_intersect_allowed, bool skip_records_in_range,
+    const MY_BITMAP *needed_fields, SEL_IMERGE *imerge, const double cost_est,
+    Key_map *needed_reg) {
+  double imerge_cost = 0.0;
+  ha_rows cpk_scan_records = 0;      // ★ 走聚簇主键的分支行数
+  ha_rows non_cpk_scan_records = 0;  // ★ 走二级索引的分支行数
+  bool all_scans_ror_able = true;
+  const Cost_model_table *const cost_model = table->cost_model();
+  double read_cost = cost_est;       // 当前的"最优替代方案代价"（通常是全表扫）
+
+  DBUG_TRACE;
+  DBUG_PRINT("info", ("Full table scan cost: %g", cost_est));
+
+  assert(table->file->stats.records);
+
+  const bool force_index_merge =
+      hint_table_state(thd, table->pos_in_table_list, INDEX_MERGE_HINT_ENUM, 0);
+
+  Opt_trace_context *const trace = &thd->opt_trace;
+  Opt_trace_object trace_best_disjunct(trace);
+  uint n_child_scans = imerge->trees.size();
+  AccessPath **range_scans =
+      param->return_mem_root->ArrayAlloc<AccessPath *>(n_child_scans);
+  if (range_scans == nullptr) {
+    return nullptr;
+  }
+  // Note: to_merge.end() is called to close this object after this for-loop.
+  Opt_trace_array to_merge(trace, "indexes_to_merge");
+  /*
+    Collect best 'range' scan for each of disjuncts, and, while doing so,
+    analyze possibility of ROR scans. Also calculate some values needed by
+    other parts of the code.
+  */
+  {
+    AccessPath **cpk_scan = nullptr;
+    bool all_scans_rors = true;
+    bool imerge_too_expensive = false;
+    AccessPath **cur_child = range_scans;
+    for (auto tree_it = imerge->trees.begin(); tree_it != imerge->trees.end();
+         ++tree_it, cur_child++) {
+      DBUG_EXECUTE("info",
+                   print_sel_tree(param, *tree_it, &(*tree_it)->keys_map,
+                                  "tree in SEL_IMERGE"););
+      Opt_trace_object trace_idx(trace);
+      // ★ 每个 OR 分支各自求"最优单索引 range 扫描"，ror_only=false
+      if (!(*cur_child = get_key_scans_params(
+                thd, param, *tree_it, true, false, ORDER_NOT_RELEVANT,
+                skip_records_in_range, read_cost, /*ror_only=*/false,
+                needed_reg))) {
+        /*
+          One of index scans in this index_merge is more expensive than entire
+          table read for another available option. The entire index_merge (and
+          any possible ROR-union) will be more expensive then, too. We continue
+          here only to update SQL_SELECT members.
+        */
+        imerge_too_expensive = true;
+      }
+
+      if (imerge_too_expensive) {
+        trace_idx.add("chosen", false).add_alnum("cause", "cost");
+        continue;
+      }
+
+      const auto &child_param = (*cur_child)->index_range_scan();
+      // ★ DESC keypart 索引不能参与 merge：多路归并要求各分支同向
+      if (!child_param.can_be_used_for_imerge) {
+        trace_idx.add("chosen", false)
+            .add_alnum("cause", "index has DESC key part");
+        continue;
+      }
+
+      imerge_cost += (*cur_child)->cost;                 // ① index_reads
+      all_scans_ror_able &= ((*tree_it)->n_ror_scans > 0);
+      all_scans_rors &= child_param.can_be_used_for_ror;
+      const bool pk_is_clustered = table->file->primary_key_is_clustered();
+      if (pk_is_clustered && child_param.index == table->s->primary_key) {
+        cpk_scan = cur_child;
+        cpk_scan_records = (*cur_child)->num_output_rows();
+      } else
+        non_cpk_scan_records += (*cur_child)->num_output_rows();
+
+      trace_idx
+          .add_utf8("index_to_merge", table->key_info[child_param.index].name)
+          .add("cumulated_cost", imerge_cost);
+    }
+
+    // Note: to_merge trace object is closed here
+    to_merge.end();
+
+    trace_best_disjunct.add("cost_of_reading_ranges", imerge_cost);
+    // ★ 早退①：任一分支不可用 / Σ扫描代价已超全表 / 分支行数之和已覆盖全表
+    if (imerge_too_expensive || (((imerge_cost > read_cost) ||
+                                  ((non_cpk_scan_records + cpk_scan_records >=
+                                    table->file->stats.records) &&
+                                   read_cost != DBL_MAX)) &&
+                                 !force_index_merge)) {
+      /*
+        Bail out if it is obvious that both index_merge and ROR-union will be
+        more expensive
+      */
+      DBUG_PRINT("info", ("Sum of index_merge scans is more expensive than "
+                          "full table scan, bailing out"));
+      trace_best_disjunct.add("chosen", false).add_alnum("cause", "cost");
+      return nullptr;
+    }
+
+    /*
+      If all scans happen to be ROR, proceed to generate a ROR-union plan (it's
+      guaranteed to be cheaper than non-ROR union), unless ROR-unions are
+      disabled in @@optimizer_switch
+    */
+    // ★ 早退②：全 ROR ⇒ 直接 ROR-union，连 Unique 去重都不用建
+    if (all_scans_rors && (index_merge_union_allowed || force_index_merge)) {
+      trace_best_disjunct.add("use_roworder_union", true)
+          .add_alnum("cause", "always_cheaper_than_not_roworder_retrieval");
+      return get_ror_union_path(
+          thd, param, table, index_merge_intersect_allowed, needed_fields,
+          imerge, read_cost, force_index_merge, {range_scans, n_child_scans},
+          range_scans, &trace_best_disjunct);
+    }
+
+    if (cpk_scan) {
+      /*
+        Add one rowid/key comparison for each row retrieved on non-CPK
+        scan. (it is done in IndexRangeScanIterator::row_in_ranges)
+      */
+      // ★ 有 CPK 分支时，非 CPK 分支的每一行都要做一次"这个 rowid 在本分支区间内吗"的比较
+      const double rid_comp_cost = cost_model->key_compare_cost(
+          static_cast<double>(non_cpk_scan_records));
+      imerge_cost += rid_comp_cost;
+      trace_best_disjunct.add("cost_of_mapping_rowid_in_non_clustered_pk_scan",
+                              rid_comp_cost);
+    }
+  }
+
+  /* Calculate cost(rowid_to_row_scan) */
+  {
+    Cost_estimate sweep_cost;
+    JOIN *join = param->query_block->join;
+    const bool is_interrupted = join && join->tables != 1;
+    // ★ ② 回表：只对非 CPK 行；CPK 分支本身就是整行扫描，不需要再回表
+    get_sweep_read_cost(table, non_cpk_scan_records, is_interrupted,
+                        &sweep_cost);
+    imerge_cost += sweep_cost.total_cost();
+    trace_best_disjunct.add("cost_sort_rowid_and_read_disk", sweep_cost);
+  }
+  AccessPath *imerge_path = nullptr;
+  DBUG_PRINT("info",
+             ("index_merge cost with rowid-to-row scan: %g", imerge_cost));
+  // ★ 超过替代方案 / 关了 sort_union 开关 ⇒ 不建 sort-union（但可能还有 ROR-union）
+  if ((imerge_cost > read_cost || !index_merge_sort_union_allowed) &&
+      !force_index_merge) {
+    trace_best_disjunct.add("use_roworder_index_merge", true)
+        .add_alnum("cause", "cost");
+  } else {
+    /* Add Unique operations cost */
+    // ★ ③ 去重：内存 RB-tree，溢出写临时文件；代价与 nkeys、ref_length、sortbuff_size 相关
+    const double dup_removal_cost = Unique::get_use_cost(
+        (uint)non_cpk_scan_records, table->file->ref_length,
+        thd->variables.sortbuff_size, cost_model);
+
+    trace_best_disjunct.add("cost_duplicate_removal", dup_removal_cost);
+    imerge_cost += dup_removal_cost;
+
+    trace_best_disjunct.add("total_cost", imerge_cost);
+    DBUG_PRINT("info", ("index_merge cost: %g (wanted: less then %g)",
+                        imerge_cost, read_cost));
+
+    if (imerge_cost < read_cost || force_index_merge) {
+      imerge_path = new (param->return_mem_root) AccessPath;
+      imerge_path->type = AccessPath::INDEX_MERGE;
+      imerge_path->index_merge().table = table;
+      imerge_path->index_merge().forced_by_hint = force_index_merge;
+      imerge_path->index_merge().allow_clustered_primary_key_scan = true;
+      imerge_path->index_merge().children =
+          new (param->return_mem_root) Mem_root_array<AccessPath *>(
+              param->return_mem_root, range_scans, range_scans + n_child_scans);
+
+      // TODO(sgunders): init_cost is high in practice, so should not be zero.
+      imerge_path->cost = imerge_cost;
+      // ★ 输出行数：分支行数直接相加，只兜底到表行数——不扣重叠
+      imerge_path->set_num_output_rows(min<double>(
+          non_cpk_scan_records + cpk_scan_records, table->file->stats.records));
+      read_cost = imerge_cost;
+    }
+  }
+
+  // ★ 只有"每个分支都至少有一个 ROR 扫描"且非 DELETE、且开了 union 开关，才再试 ROR-union
+  if (!all_scans_ror_able || thd->lex->sql_command == SQLCOM_DELETE ||
+      (!index_merge_union_allowed && !force_index_merge))
+    return imerge_path;
+
+  /* Ok, it is possible to build a ROR-union, try it. */
+  AccessPath **roru_read_plans =
+      param->return_mem_root->ArrayAlloc<AccessPath *>(n_child_scans);
+  if (roru_read_plans == nullptr) {
+    return imerge_path;
+  }
+
+  /* Collect best 'range' scan for each of disjuncts, and, while doing so,
+     consider only ROR scans. */
+  assert(imerge->trees.size() == n_child_scans);
+  {
+    Opt_trace_array to_merge_ror(trace, "indexes_to_merge_in_rowid_order");
+    for (size_t i = 0; i < n_child_scans; ++i) {
+      Opt_trace_object trace_idx(trace);
+      // ★ 第二轮：ror_only=true，只要"能按 rowid 序输出"的扫描
+      roru_read_plans[i] = get_key_scans_params(
+          thd, param, imerge->trees[i], true, false, ORDER_NOT_RELEVANT,
+          skip_records_in_range, read_cost, /*ror_only=*/true, needed_reg);
+      if (roru_read_plans[i] == nullptr) return imerge_path;
+    }
+  }
+
+  AccessPath *ror_union_path = get_ror_union_path(
+      thd, param, table, index_merge_intersect_allowed, needed_fields, imerge,
+      read_cost, force_index_merge, {roru_read_plans, n_child_scans},
+      roru_read_plans, &trace_best_disjunct);
+
+  if (ror_union_path == nullptr) {
+    // No ROR-union plan found.
+    return imerge_path;
+  }
+  if (imerge_path != nullptr && imerge_path->cost < ror_union_path->cost) {
+    // The best sort-union is cheaper than the best ROR-union.
+    return imerge_path;
+  }
+  return ror_union_path;
+}
+```
+
+**五个要点**：
+
+- **CPK / non-CPK 拆分是所有复杂度的来源**。聚簇主键索引的扫描本身就按主键序、并且直接拿到整行，所以它既能当"索引扫描"又能当"回表"；二级索引只给 rowid，必须额外做 rowid→row 的 sweep。代码因此维护两组行数（`cpk_scan_records` / `non_cpk_scan_records`），`get_sweep_read_cost` 与 `Unique` 都只按非 CPK 行数计费。`allow_clustered_primary_key_scan = true` 就是告诉执行器"CPK 分支可以不回表"。
+- **`imerge_too_expensive` 是"一旦为真，后续分支只更新 SQL_SELECT、不再算代价"**：因为 index merge 的总代价 = 各分支之和，任一分支已比全表贵，整体必然更贵，提前放弃能省掉后续 index dive。注意它不影响 `needed_reg` 的登记——那是给 join 优化器判断"该表是否可被优先读"用的，属于副作用。
+- **`all_scans_ror_able` 与 `all_scans_rors` 是两个不同变量**：前者要求"每个分支都至少存在一个 ROR 候选索引"（`n_ror_scans > 0`），后者要求"刚选中的那个扫描本身就能 ROR"（`can_be_used_for_ror`）。提前返回 ROR-union 用的是后者（更严格），末尾"再试一次"用的是前者（更宽松，允许重新选 ROR 扫描）——所以第二阶段要**重新跑一遍 `get_key_scans_params(ror_only=true)`**。
+- **行数口径不一致是有意的**：sort-union 的 `num_output_rows = min(Σ分支行数, 表行数)`，不做任何重叠扣减（比 ROR-union 的容斥式保守），因为 sort-union 在 `Unique` 之前确实不知道重复多少；这会让它的行数偏大、进而影响上层 join 的行数估算——**同一个 OR 查询，选 sort-union 还是 ROR-union，下游 join 的行数估计会不同**。
+- **开关分工**：`index_merge` 是总开关（`test_quick_select` 里决定要不要进这个分支），`index_merge_union` 管 ROR-union，`index_merge_sort_union` 管 sort-union，`index_merge_intersection` 只作用于 4.4 的交集。hint `INDEX_MERGE` / `NO_INDEX_MERGE` 通过 `hint_table_state(..., INDEX_MERGE_HINT_ENUM, 0)` 强制/禁止，`force_index_merge` 为真时所有代价比较都被绕过（包括"比全表贵"的早退）。
+
+**执行期对应**：三个孩子 + `Unique` 去重落成 `IndexMergeIterator`（两阶段：先扫全部孩子收集 rowid，`Unique` 去重后再逐个回表），ROR-union 落成 `RowIDUnionIterator`（n 路堆归并），交集落成 `RowIDIntersectionIterator`。三者的状态机与代码见 [`../../09_executor_iterator.md`](../../09_executor_iterator.md) 2.3 节。
+
+**观测**：`optimizer_trace` 的 `analyzing_index_merge_union` 下，`indexes_to_merge`（第一次、非 ROR 限制）→ `cost_of_reading_ranges` → `cost_sort_rowid_and_read_disk` → `cost_duplicate_removal` → `total_cost` → `use_roworder_union` / `use_roworder_index_merge` / `chosen`；第二轮 ROR 候选在 `indexes_to_merge_in_rowid_order`。
 
 > **执行期**：三种 index merge 的运行形态（`RowIDIntersectionIterator` / `RowIDUnionIterator` / `IndexMergeIterator`）是火山模型迭代器，见 [`../../09_executor_iterator.md`](../../09_executor_iterator.md) 2.3 节。上面估算的回表（`ha_rnd_pos`）、堆归并（`key_compare_cost`）、去重（`Unique`）各自对应那里的执行步骤。
 

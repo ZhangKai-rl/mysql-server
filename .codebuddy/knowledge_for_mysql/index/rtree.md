@@ -317,6 +317,188 @@ enum page_cur_mode_t {
 
 ---
 
+### ★ MBR 在记录里的编码（32 字节裸 double 数组）
+
+`storage/innobase/include/gis0rtree.ic:151-175`：
+
+```c
+/** Sets pointer to the data and length in a field. */
+static inline void rtr_write_mbr(byte *data,           /*!< out: data */
+                                 const rtr_mbr_t *mbr) /*!< in: data */
+{
+  const double *my_mbr = reinterpret_cast<const double *>(mbr);
+
+  for (uint i = 0; i < SPDIMS * 2; i++) {
+    mach_double_write(data + i * sizeof(double), my_mbr[i]);
+  }
+}
+
+/** Sets pointer to the data and length in a field. */
+static inline void rtr_read_mbr(const byte *data, /*!< in: data */
+                                rtr_mbr_t *mbr)   /*!< out: MBR */
+{
+  for (uint i = 0; i < SPDIMS * 2; i++) {
+    (reinterpret_cast<double *>(mbr))[i] =
+        mach_double_read(data + i * sizeof(double));
+  }
+
+  ut_ad(mbr->xmin == DBL_MAX || mbr->xmax == -DBL_MAX ||
+        mbr->xmin <= mbr->xmax);
+  ut_ad(mbr->ymin == DBL_MAX || mbr->ymax == -DBL_MAX ||
+        mbr->ymin <= mbr->ymax);
+}
+```
+
+结点指针的构造（`gis0rtree.cc:131-175`）——**非叶记录 = `MBR(32B) + child page no(4B)`**：
+
+```c
+dtuple_t *rtr_index_build_node_ptr(const dict_index_t *index,
+                                   const rtr_mbr_t *mbr, const rec_t *rec,
+                                   page_no_t page_no, mem_heap_t *heap) {
+  ...
+  ut_ad(dict_index_is_spatial(index));
+
+  n_unique = DICT_INDEX_SPATIAL_NODEPTR_SIZE;
+
+  tuple = dtuple_create(heap, n_unique + 1);
+
+  /* For rtree internal node, we need to compare page number
+  fields. */
+  dtuple_set_n_fields_cmp(tuple, n_unique + 1);
+  ...
+  /* Write page no field */
+  buf = static_cast<byte *>(mem_heap_alloc(heap, 4));
+
+  mach_write_to_4(buf, page_no);
+
+  field = dtuple_get_nth_field(tuple, n_unique);
+  dfield_set_data(field, buf, 4);
+
+  dtype_set(dfield_get_type(field), DATA_SYS_CHILD, DATA_NOT_NULL, 4);
+
+  /* Set info bits. */
+  info_bits = rec_get_info_bits(rec, dict_table_is_comp(index->table));
+  dtuple_set_info_bits(tuple, info_bits | REC_STATUS_NODE_PTR);
+
+  /* Set mbr as index entry data */
+  field = dtuple_get_nth_field(tuple, 0);
+
+  buf = static_cast<byte *>(mem_heap_alloc(heap, DATA_MBR_LEN));
+
+  rtr_write_mbr(buf, mbr);
+
+  dfield_set_data(field, buf, DATA_MBR_LEN);
+```
+
+/* 【注】★ 三点：① MBR 就是**第 0 字段**，占满 `DATA_MBR_LEN = 32` 字节；
+   ② 比较字段数被设成 `n_unique + 1`——**连 child page no 一起比**，这样 R-tree 内部
+   结点的记录才能唯一区分（两个子页 MBR 相同是合法的）；③ 空 MBR 的哨兵值由
+   `ut_ad` 暴露：`xmin == DBL_MAX || xmax == -DBL_MAX`。 */
+
+### ★ SRS：笛卡尔与地理是两套公式
+
+InnoDB 侧把 SRS 缓存在索引上（`dict0mem.h:1162-1170`、`:1251-1255`）：
+
+```c
+  /** spatial reference id */
+  uint32_t srid;
+
+  /** says whether SRID is valid - it cane be undefined */
+  bool srid_is_valid;
+
+  /** Cached spatial reference system dictionary entry used by R-tree indexes.
+   */
+  std::unique_ptr<dd::Spatial_reference_system> rtr_srs;
+```
+
+```c
+  /** Node sequence number for RTree */
+  rtr_ssn_t rtr_ssn;
+
+  /** tracking all R-Tree search cursors */
+  rtr_info_track_t *rtr_track;
+```
+
+装载点（`dict0dd.cc:5248`）：
+
+```c
+      index->rtr_srs.reset(fetch_srs(index->srid));
+```
+
+DD 层的判据（`sql/dd/impl/types/spatial_reference_system_impl.h:191-224`）：
+
+```c
+  bool is_projected() const override {
+    return (m_parsed_definition->srs_type() == gis::srs::Srs_type::PROJECTED);
+  }
+
+  bool is_geographic() const override {
+    return (m_parsed_definition->srs_type() == gis::srs::Srs_type::GEOGRAPHIC);
+  }
+
+  bool is_cartesian() const override {
+    return (m_parsed_definition->srs_type() == gis::srs::Srs_type::PROJECTED);
+  }
+  ...
+  double semi_major_axis() const override {
+    if (is_geographic()) {
+      return static_cast<gis::srs::Geographic_srs *>(m_parsed_definition.get())
+          ->semi_major_axis();
+    } else {
+      return 0.0;
+    }
+  }
+```
+
+/* 【注】★ `is_cartesian()` 与 `is_projected()` 在本版本**是同一个判据**（都等于
+   `Srs_type::PROJECTED`）——即"**非地理即笛卡尔**"。所有 R-tree 的几何调用都把
+   `index->rtr_srs.get()` 作为第一个参数传下去（如 `gis0rtree.cc:983/1696/1743`），
+   由被调函数内部按 `is_geographic()` 走球面/椭球公式。这就是"同一份代码两套几何"的实现方式。
+   ★ SRS **没有**对应系统变量，它存在 `mysql.st_spatial_reference_systems` DD 表里。 */
+
+几何函数的声明（`sql/gis/rtree_support.h:152-236`；实现不在本文范围，见 [`types.md`](types.md)）：
+
+```c
+/// Computes the combined area of two MBRs.
+///
+/// The MBRs may overlap.
+///
+/// @note The function takes a dimension parameter, but currently only supports
+/// 2d MBRs.
+///
+/// @return The area of MBR a expanded by MBR b.
+double mbr_join_area(const dd::Spatial_reference_system *srs, const double *a,
+                     const double *b, int n_dim);
+
+/// Computes the area of an MBR.
+/// ...
+/// @return Are of the MBR.
+double compute_area(const dd::Spatial_reference_system *srs, const double *a,
+                    int n_dim);
+```
+
+```c
+/// Computes the extra area covered if an MBR is expanded to cover another MBR.
+///
+/// The formula is area(a + b) - area(a). This is generally different from
+/// area(b). If MBR b overlaps MBR a, area(a+b) - area(a) < area(b). If they are
+/// far apart, area(a+b) - area(a) > area(b).
+///
+/// @note If MBRs a and b are far apart, the function may return Inf.
+/// ...
+/// @return The increase in area when expanding from MBR a to also cover MBR b.
+double rtree_area_increase(const dd::Spatial_reference_system *srs,
+                           const uchar *mbr_a, const uchar *mbr_b, int mbr_len,
+                           double *ab_area);
+
+/// Calculates the overlapping area between two MBRs.
+/// ...
+/// @return The area of the overlapping region.
+double rtree_area_overlapping(const dd::Spatial_reference_system *srs,
+                              const uchar *mbr_a, const uchar *mbr_b,
+                              int mbr_len);
+```
+
 ### 写路径
 
 #### 插入：两阶段的子树选择
@@ -495,6 +677,378 @@ if (rec_info & REC_INFO_MIN_REC_FLAG) {
 
 ---
 
+### 分裂的主体执行：SSN 交接 + 记录搬迁 + 二次分裂
+
+`rtr_split_node_t`（`storage/innobase/include/gis0geo.h:42-48`）：
+
+```c
+/* Rtree split node structure. */
+struct rtr_split_node_t {
+  double square;  /* square of the mbr.*/
+  int n_node;     /* which group in.*/
+  uchar *key;     /* key. */
+  double *coords; /* mbr. */
+};
+```
+
+`gis0rtree.cc:929-1205`（`func_start:` 之后的关键段）：
+
+```c
+  /* Divide all mbrs to two groups. */
+  n_recs = page_get_n_recs(page) + 1;
+  ...
+  first_rec_group = split_rtree_node(
+      rtr_split_node_array, static_cast<int>(n_recs),
+      static_cast<int>(total_data), static_cast<int>(insert_size), 0, 2, 2,
+      &buf_pos, SPDIMS, static_cast<uchar *>(first_rec),
+      cursor->index->rtr_srs.get());
+```
+
+```c
+  /* Allocate a new page to the index */
+  direction = FSP_UP;
+  hint_page_no = page_no + 1;
+  new_block = btr_page_alloc(cursor->index, hint_page_no, direction, page_level,
+                             mtr, mtr);
+  new_page_zip = buf_block_get_page_zip(new_block);
+  btr_page_create(new_block, new_page_zip, cursor->index, page_level, mtr);
+
+  new_page = buf_block_get_frame(new_block);
+  ut_ad(page_get_ssn_id(new_page) == 0);
+
+  /* Set new ssn to the new page and page. */
+  page_set_ssn_id(new_block, new_page_zip, current_ssn, mtr);
+  next_ssn = rtr_get_new_ssn_id(cursor->index);
+
+  page_set_ssn_id(block, page_zip, next_ssn, mtr);
+```
+
+/* 【注】★ SSN 的交接规则很关键：**新页继承旧页当前的 SSN，旧页拿到新分配的 next_ssn**。
+   这样查询路径上记下的旧 SSN 仍然能在新页上"命中"，而旧页因为 SSN 变大，
+   查询会发现"页被分裂过"，于是顺着 right sibling 继续找（见下文并发一节）。 */
+
+记录搬迁 + **锁迁移**：
+
+```c
+  /* Keep recs in first group to the old page, move recs in second
+  groups to the new page. */
+  if (false
+#ifdef UNIV_ZIP_COPY
+      || page_zip
+#endif
+      || !rtr_split_page_move_rec_list(rtr_split_node_array, first_rec_group,
+                                       new_block, block, first_rec,
+                                       cursor->index, *heap, mtr)) {
+    ...
+    /* Update the lock table */
+    lock_rtr_move_rec_list(new_block, block, rec_move, moved);
+```
+
+决定新记录落到哪一页并插入（失败则 reorganize 重试）：
+
+```c
+  /* Insert the new rec to the proper page. */
+  cur_split_node = end_split_node - 1;
+  if (cur_split_node->n_node != first_rec_group) {
+    insert_block = new_block;
+  } else {
+    insert_block = block;
+  }
+
+  /* Reposition the cursor for insert and try insertion */
+  page_cursor = btr_cur_get_page_cur(cursor);
+
+  page_cur_search(insert_block, cursor->index, tuple, PAGE_CUR_LE, page_cursor);
+  ...
+  rec = page_cur_tuple_insert(page_cursor, tuple, cursor->index, offsets, heap,
+                              mtr);
+
+  /* If insert did not fit, try page reorganization.
+  For compressed pages, page_cur_tuple_insert() will have
+  attempted this already. */
+  if (rec == nullptr) {
+    if (!page_cur_get_page_zip(page_cursor) &&
+        btr_page_reorganize(page_cursor, cursor->index, mtr)) {
+      rec = page_cur_tuple_insert(page_cursor, tuple, cursor->index, offsets,
+                                  heap, mtr);
+    }
+    /* If insert fail, we will try to split the insert_block
+    again. */
+  }
+```
+
+重算两页 MBR → 迁移谓词锁 → 调整上层 → **新 SSN 写回 root**：
+
+```c
+  /* Calculate the mbr on the upper half-page, and the mbr on
+  original page. */
+  rtr_page_cal_mbr(cursor->index, block, &mbr, *heap);
+  rtr_page_cal_mbr(cursor->index, new_block, &new_mbr, *heap);
+  prdt.data = &mbr;
+  new_prdt.data = &new_mbr;
+  ...
+  /* Check any predicate locks need to be moved/copied to the
+  new page */
+  lock_prdt_update_split(block, new_block, &prdt, &new_prdt);
+
+  /* Adjust the upper level. */
+  rtr_adjust_upper_level(cursor, flags, block, new_block, &mbr, &new_mbr, mtr);
+
+  /* Save the new ssn to the root page, since we need to reinit
+  the first ssn value from it after restart server. */
+
+  root_block = btr_root_block_get(cursor->index, RW_SX_LATCH, mtr);
+
+  page_zip = buf_block_get_page_zip(root_block);
+  page_set_ssn_id(root_block, page_zip, next_ssn, mtr);
+```
+
+/* 【注】★ 把新 SSN 写回 **root 页**是为了崩溃恢复：重启后内存的 `rtr_ssn.seq_no`
+   还没初始化，就从 root 页读回来 +1（见后文 `btr0cur.cc:1248-1268`）。 */
+
+**插入仍放不下 → 二次分裂**（`goto func_start` 回到标签重来）：
+
+```c
+  /* If the new res insert fail, we need to do another split
+   again. */
+  if (!rec) {
+    ...
+    if (cursor->m_own_rtr_info) {
+      /* We need to clean the parent path here and search father node later,
+      otherwise, it's possible that find a wrong parent. */
+      rtr_clean_rtr_info(cursor->rtr_info, true);
+    }
+
+    cursor->rtr_info = nullptr;
+    n_iterations++;
+
+    rec_t *i_rec =
+        page_rec_get_next(page_get_infimum_rec(buf_block_get_frame(block)));
+    btr_cur_position(cursor->index, i_rec, block, cursor);
+
+    goto func_start;
+  }
+  ...
+  MONITOR_INC(MONITOR_INDEX_SPLIT);
+```
+
+/* 【注】★ 那条注释解释了为什么要 `rtr_clean_rtr_info()`：**不清父路径就会找到错的父节点**。
+   这是 R-tree 分裂比 B-tree 复杂的地方——B-tree 分裂只需重定位 cursor，R-tree 还得清搜索路径。 */
+
+### MBR 上溯：两条路
+
+**常规插入**（`rtr_ins_enlarge_mbr()`，`gis0rtree.cc:1207-1269`）——只有 `mbr_inc != 0` 才改：
+
+```c
+  /* If no rtr_info or rtree is one level tree, return. */
+  if (!btr_cur->rtr_info || btr_cur->tree_height == 1) {
+    return (err);
+  }
+  ...
+  for (ulint i = 1; i < btr_cur->tree_height; i++) {
+    node_visit = rtr_get_parent_node(btr_cur, i, true);
+    ut_ad(node_visit != nullptr);
+
+    /* If there's no mbr enlarge, return.*/
+    if (node_visit->mbr_inc == 0) {
+      block = node_visit->cursor->get_block();
+      continue;
+    }
+
+    /* Calculate the mbr of the child page. */
+    rtr_page_cal_mbr(index, block, &new_mbr, heap);
+
+    /* Get father block. */
+    btr_cur_t cursor;
+    offsets = rtr_page_get_father_block(nullptr, heap, index, block, mtr,
+                                        btr_cur, &cursor);
+    ...
+    /* Update the mbr field of the rec. */
+    if (!rtr_update_mbr_field(&cursor, offsets, nullptr, page, &new_mbr,
+                              nullptr, mtr)) {
+      err = DB_ERROR;
+      break;
+    }
+```
+
+**分裂后**（`rtr_adjust_upper_level()`，`gis0rtree.cc:557-722`）——先改旧页的父 MBR，再为新页插入一条 node ptr：
+
+```c
+/** Update parent page's MBR and Predicate lock information during a split */
+static void rtr_adjust_upper_level(
+    btr_cur_t *sea_cur,     /*!< in: search cursor */
+    uint32_t flags,         /*!< in: undo logging and locking flags */
+    buf_block_t *block,     /*!< in/out: page to be split */
+    buf_block_t *new_block, /*!< in/out: the new half page */
+    rtr_mbr_t *mbr,         /*!< in: MBR on the old page */
+    rtr_mbr_t *new_mbr,     /*!< in: MBR on the new page */
+    mtr_t *mtr)             /*!< in: mtr */
+{
+  ...
+  /* Set new mbr for the old page on the upper level. */
+  offsets = rtr_page_get_father_block(nullptr, heap, index, block, mtr, sea_cur,
+                                      &cursor);
+
+  page_cursor = btr_cur_get_page_cur(&cursor);
+
+  rtr_get_mbr_from_rec(page_cursor->rec, offsets, &parent_mbr);
+
+  rtr_update_mbr_field(&cursor, offsets, nullptr, page, mbr, nullptr, mtr);
+
+  /* Already updated parent MBR, reset in our path */
+  if (sea_cur->rtr_info) {
+    node_visit_t *node_visit = rtr_get_parent_node(sea_cur, level + 1, true);
+    if (node_visit) {
+      node_visit->mbr_inc = 0;
+    }
+  }
+
+  /* Insert the node for the new page. */
+  node_ptr_upper = rtr_index_build_node_ptr(
+      index, new_mbr, page_rec_get_next(page_get_infimum_rec(new_page)),
+      new_page_no, heap);
+  ...
+  err = btr_cur_optimistic_insert(
+      flags | BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG | BTR_NO_UNDO_LOG_FLAG,
+      &cursor, &offsets, &heap, node_ptr_upper, &rec, &dummy_big_rec, nullptr,
+      mtr);
+
+  if (err == DB_FAIL) {
+    ...
+    err = btr_cur_pessimistic_insert(
+        flags | BTR_NO_LOCKING_FLAG | BTR_KEEP_SYS_FLAG | BTR_NO_UNDO_LOG_FLAG,
+        &cursor, &offsets, &new_heap, node_ptr_upper, &rec, &dummy_big_rec,
+        nullptr, mtr);
+    ...
+  }
+  ...
+  lock_prdt_update_parent(block, new_block, &prdt, &new_prdt,
+                          page_cursor->block->page.id);
+```
+
+/* 【注】★ 上层插入 node ptr 时带了三个 flag：`BTR_NO_LOCKING_FLAG`（不加普通锁，
+   谓词锁由 `lock_prdt_update_parent()` 单独处理）、`BTR_KEEP_SYS_FLAG`、
+   `BTR_NO_UNDO_LOG_FLAG`（**内部结点的改动不记 undo**）。 */
+
+`rtr_update_mbr_field()`（`gis0rtree.cc:246-299`）——**最左记录要 in-place 更新**：
+
+```c
+  if (rec_info & REC_INFO_MIN_REC_FLAG) {
+    /* When the rec is minimal rec in this level, we do
+     in-place update for avoiding it move to other place. */
+    ...
+    rtr_update_mbr_field_in_place(index, rec, offsets, mbr, mtr);
+```
+
+/* 【注】★ 为什么最左记录必须 in-place：它是该层的"最小记录"标记（`REC_INFO_MIN_REC_FLAG`），
+   一旦被删除重建就会丢失标记。 */
+
+### 删除与合并：R-tree 只在两处有分支
+
+★ `rtr_page_delete()` **不存在**。R-tree 删除**复用 B-tree 的**删除函数，只有两处特化：
+
+**(a) 乐观删除无 R-tree 分支**（`btr0cur.cc:4704-4783`）——说明记录级删除与 B-tree 完全同构：
+
+```c
+bool btr_cur_optimistic_delete_func(btr_cur_t *cursor,
+                                    IF_DEBUG(ulint flags, ) mtr_t *mtr) {
+  ...
+  /* This is intended only for leaf page deletions */
+
+  block = btr_cur_get_block(cursor);
+
+  ut_ad(page_is_leaf(buf_block_get_frame(block)));
+  ...
+  if (no_compress_needed) {
+    ...
+    lock_update_delete(block, rec);
+
+    btr_search_update_hash_on_delete(cursor);
+    ...
+      page_cur_delete_rec(btr_cur_get_page_cur(cursor), cursor->index, offsets,
+                          mtr);
+    ...
+  } else {
+    /* prefetch siblings of the leaf for the pessimistic
+    operation. */
+    btr_cur_prefetch_siblings(block);
+  }
+```
+
+**(b) 悲观删除里删掉"最左 node pointer"时，父 MBR 要改成新最左记录的 MBR**（`btr0cur.cc:4903-4942`）：
+
+```c
+    } else if (dict_index_is_spatial(index)) {
+      /* For rtree, if delete the leftmost node pointer,
+      we need to update parent page. */
+      rtr_mbr_t father_mbr;
+      rec_t *father_rec;
+      btr_cur_t father_cursor;
+      ulint *offsets;
+      bool upd_ret;
+      ulint len;
+
+      rtr_page_get_father_block(nullptr, heap, index, block, mtr, nullptr,
+                                &father_cursor);
+      offsets = rec_get_offsets(btr_cur_get_rec(&father_cursor), index, nullptr,
+                                ULINT_UNDEFINED, UT_LOCATION_HERE, &heap);
+
+      father_rec = btr_cur_get_rec(&father_cursor);
+      rtr_read_mbr(rec_get_nth_field(nullptr, father_rec, offsets, 0, &len),
+                   &father_mbr);
+
+      upd_ret = rtr_update_mbr_field(&father_cursor, offsets, nullptr, page,
+                                     &father_mbr, next_rec, mtr);
+```
+
+/* 【注】★ 注意它**不是收缩父 MBR**，而是直接用"新最左记录"的 MBR 覆盖。
+   这就是"R-tree 的父 MBR 只扩不缩"的直观体现——真要收缩得等页合并（`btr_compress`）。 */
+
+**(c) 合并时才更新父 MBR**（`btr0btr.cc:3122-3144`，在 `btr_compress` 内）：
+
+```c
+    /* For rtree, we need to update father's mbr. */
+    if (dict_index_is_spatial(index)) {
+      /* We only support merge pages with the same parent
+      page */
+      if (!rtr_check_same_block(index, &cursor2,
+                                btr_cur_get_block(&father_cursor), merge_block,
+                                heap)) {
+        is_left = false;
+        goto retry;
+      }
+
+      /* Set rtr_info for cursor2, since it is
+      necessary in recursive page merge. */
+      cursor2.rtr_info = cursor->rtr_info;
+      cursor2.tree_height = cursor->tree_height;
+      ...
+      /* Check if parent entry needs to be updated */
+      mbr_changed = rtr_merge_mbr_changed(&cursor2, &father_cursor, offsets2,
+                                          offsets, &new_mbr);
+    }
+```
+
+/* 【注】★ "**We only support merge pages with the same parent page**"——
+   R-tree 的页合并比 B-tree 受限：不同父的页不让合。 */
+
+**(d) 删 node pointer**：`rtr_node_ptr_delete()`（`gis0rtree.cc:1578-1589`）：
+
+```c
+void rtr_node_ptr_delete(btr_cur_t *sea_cur, mtr_t *mtr) {
+  dberr_t err;
+
+  auto compressed =
+      btr_cur_pessimistic_delete(&err, true, sea_cur, BTR_CREATE_FLAG, false, 0,
+                                 0, 0, mtr, nullptr, nullptr);
+  ut_a(err == DB_SUCCESS);
+
+  if (!compressed) {
+    btr_cur_compress_if_useful(sea_cur, false, mtr);
+  }
+}
+```
+
 ### 并发与特殊机制
 
 #### 谓词锁：R-tree 上没有 gap lock
@@ -653,6 +1207,536 @@ static Sys_var_have Sys_have_rtree_keys(
 
 ---
 
+### ★ SSN：页分裂的"版本号"，存在页头被抢用的字段里
+
+`storage/innobase/include/gis0type.h:57-58`、`:159-163`：
+
+```c
+/* Node Sequence Number. Only updated when page splits */
+typedef uint32_t node_seq_t;
+```
+
+```c
+/* Node Sequence Number and mutex protects it. */
+typedef struct rtree_ssn {
+  ib_mutex_t mutex;  /*!< mutex protect the seq num */
+  node_seq_t seq_no; /*!< the SSN (node sequence number) */
+} rtr_ssn_t;
+```
+
+★ **SSN 抢用了 FIL 头的 `FIL_PAGE_FILE_FLUSH_LSN`**（`storage/innobase/include/fil0types.h:103-104`）：
+
+```c
+/** This overloads FIL_PAGE_FILE_FLUSH_LSN for RTREE Split Sequence Number */
+constexpr uint32_t FIL_RTREE_SPLIT_SEQ_NUM = FIL_PAGE_FILE_FLUSH_LSN;
+```
+
+/* 【注】★ R-tree 页不参与 redo 的 flush LSN 语义（索引页的 LSN 另有 `FIL_PAGE_LSN`），
+   所以这 8 字节可以安全地抢来当 SSN。这是"空间换字段"的典型做法。 */
+
+读写与分配（`gis0rtree.ic:124-149`；★ 真名 `rtr_get_new_ssn_id` / `rtr_get_current_ssn_id`，
+**不是** `rtr_get_ssn`）：
+
+```c
+/** Allocates a new Split Sequence Number.
+ @return new SSN id */
+static inline node_seq_t rtr_get_new_ssn_id(
+    dict_index_t *index) /*!< in/out: the index struct */
+{
+  node_seq_t ssn;
+
+  mutex_enter(&(index->rtr_ssn.mutex));
+  ssn = ++index->rtr_ssn.seq_no;
+  mutex_exit(&(index->rtr_ssn.mutex));
+
+  return (ssn);
+}
+/** Get the current Split Sequence Number.
+ @return current SSN id */
+static inline node_seq_t rtr_get_current_ssn_id(
+    dict_index_t *index) /*!< in: index struct */
+{
+  node_seq_t ssn;
+
+  mutex_enter(&(index->rtr_ssn.mutex));
+  ssn = index->rtr_ssn.seq_no;
+  mutex_exit(&(index->rtr_ssn.mutex));
+
+  return (ssn);
+}
+```
+
+```c
+/** Returns the RTREE SPLIT SEQUENCE NUMBER (FIL_RTREE_SPLIT_SEQ_NUM).
+@param[in]      page    page
+@return SPLIT SEQUENCE NUMBER */
+static inline node_seq_t page_get_ssn_id(const page_t *page) {
+  ut_ad(page);
+
+  return (static_cast<node_seq_t>(
+      mach_read_from_8(page + FIL_RTREE_SPLIT_SEQ_NUM)));
+}
+```
+
+### ★ SSN 解决什么问题：并发插入导致分裂时查询不丢数据
+
+**搜索恢复**（`gis0sea.cc:1198-1267`）——页被分裂过就顺着右兄弟继续找：
+
+```c
+  /* Page has changed, for R-Tree, the page cannot be shrunk away,
+  so we search the page and its right siblings */
+  buf_block_t *block;
+  node_seq_t page_ssn;
+  ...
+  node_visit_t *node = rtr_get_parent_node(btr_cur, level, false);
+  ...
+  node_seq_t path_ssn = node->seq_no;
+  ...
+search_again:
+  ...
+  /* Get the page SSN */
+  page = buf_block_get_frame(block);
+  page_ssn = page_get_ssn_id(page);
+  ...
+  /* Check the page SSN to see if it has been split, if so, search
+  the right page */
+  if (!ret && page_ssn > path_ssn) {
+    page_no = btr_page_get_next(page, mtr);
+    goto search_again;
+  }
+```
+
+/* 【注】★ 判据是 **`page_ssn > path_ssn`**：路径上记的 SSN 是"我下来时看到的值"，
+   页当前的 SSN 更大 ⇒ 期间发生过分裂 ⇒ 记录可能已被搬到右兄弟页。
+   而**页不会 shrink away**（R-tree 不做页删除，只做合并且受限），所以顺着右链一路找下去必然能找到。 */
+
+**重启恢复**（`btr0cur.cc:1248-1268`）——内存 SSN 未初始化时从 root 页读回：
+
+```c
+    if (dict_index_is_spatial(index)) {
+      ut_ad(cursor->rtr_info);
+
+      node_seq_t seq_no = rtr_get_current_ssn_id(index);
+
+      /* If SSN in memory is not initialized, fetch
+      it from root page */
+      if (seq_no < 1) {
+        node_seq_t root_seq_no;
+
+        root_seq_no = page_get_ssn_id(page);
+
+        mutex_enter(&(index->rtr_ssn.mutex));
+        index->rtr_ssn.seq_no = root_seq_no + 1;
+        mutex_exit(&(index->rtr_ssn.mutex));
+      }
+```
+
+### `rtr_info_t`：一次搜索的完整上下文
+
+★ 真名在 `gis0type.h:108-147`（**不是** `gis0rtree.h`）：
+
+```c
+/** Vectors holding the matching internal pages/nodes and leaf records */
+typedef struct rtr_info {
+  rtr_node_path_t *path; /*!< vector holding matching pages */
+  rtr_node_path_t *parent_path;
+  /*!< vector holding parent pages during
+  search */
+  matched_rec_t *matches; /*!< struct holding matching leaf records */
+  ib_mutex_t rtr_path_mutex;
+  /*!< mutex protect the "path" vector */
+  buf_block_t *tree_blocks[RTR_MAX_LEVELS + RTR_LEAF_LATCH_NUM];
+  /*!< tracking pages that would be locked
+  at leaf level, for future free */
+  ulint tree_savepoints[RTR_MAX_LEVELS + RTR_LEAF_LATCH_NUM];
+  /*!< savepoint used to release latches/blocks
+  on each level and leaf level */
+  rtr_mbr_t mbr;       /*!< the search MBR */
+  que_thr_t *thr;      /*!< the search thread */
+  mem_heap_t *heap;    /*!< memory heap */
+  btr_cur_t *cursor;   /*!< cursor used for search */
+  dict_index_t *index; /*!< index it is searching */
+  bool need_prdt_lock;
+  /*!< whether we will need predicate lock
+  the tree */
+  bool need_page_lock;
+  /*!< whether we will need predicate page lock
+  the tree */
+  bool allocated; /*!< whether this structure is allocate or
+                on stack */
+  bool mbr_adj;   /*!< whether mbr will need to be enlarged
+                  for an insertion operation */
+  bool fd_del;    /*!< found deleted row */
+  const dtuple_t *search_tuple;
+  /*!< search tuple being used */
+  page_cur_mode_t search_mode;
+  /*!< current search mode */
+
+  /* TODO: This is for a temporary fix, will be removed later */
+  bool *is_dup;
+  /*!< whether the current rec is a duplicate record. */
+} rtr_info_t;
+```
+
+/* 【注】① 三个容器各司其职：`path`（匹配的非叶页栈）、`parent_path`（父路径，插入时用）、
+   `matches`（匹配的叶子记录）；② `tree_blocks` + `tree_savepoints` 是**为将来释放 latch 做准备**，
+   与 B-tree 的 `btr_pcur_t` 类似但更复杂；③ `mbr_adj` 是"插入时发现父 MBR 需要扩大"的标志，
+   见下。 */
+
+### 谓词锁：R-tree 上没有 gap lock
+
+`lock_prdt_t`（`storage/innobase/include/lock0prdt.h:39-43`）：
+
+```c
+/* Predicate lock data */
+typedef struct lock_prdt {
+  void *data; /* Predicate data */
+  uint16 op;  /* Predicate operator */
+} lock_prdt_t;
+```
+
+★ **冲突判定本身就是一个几何谓词**（`lock0prdt.cc:95-141`）——这是 R-tree 锁与 B-tree 锁的根本差别：
+
+```c
+/** Check whether two predicate locks are compatible with each other
+...
+@return true if consistent */
+static bool lock_prdt_consistent(lock_prdt_t *prdt1, lock_prdt_t *prdt2,
+                                 ulint op,
+                                 const dd::Spatial_reference_system *srs) {
+  ...
+  switch (action) {
+    case PAGE_CUR_CONTAIN:
+      ret = mbr_contain_cmp(srs, mbr1, mbr2);
+      break;
+    case PAGE_CUR_DISJOINT:
+      ret = mbr_disjoint_cmp(srs, mbr1, mbr2);
+      break;
+    case PAGE_CUR_MBR_EQUAL:
+      ret = mbr_equal_cmp(srs, mbr1, mbr2);
+      break;
+    case PAGE_CUR_INTERSECT:
+      ret = mbr_intersect_cmp(srs, mbr1, mbr2);
+      break;
+    case PAGE_CUR_WITHIN:
+      ret = mbr_within_cmp(srs, mbr1, mbr2);
+      break;
+    default:
+      ib::error(ER_IB_MSG_645) << "invalid operator " << action;
+      ut_error;
+  }
+
+  return (ret);
+}
+```
+
+/* 【注】★ B-tree 的锁冲突是"**是否同一条记录 / 同一个 gap**"（离散的）；
+   R-tree 的锁冲突是"**两个 MBR 是否满足某个几何关系**"（连续的）。
+   这就是为什么它必须叫"谓词锁"——锁的对象是一个**谓词（条件）**而非一个位置。 */
+
+插入侧的检查（`lock0prdt.cc:428-517`，节选）：
+
+```c
+dberr_t lock_prdt_insert_check_and_lock(
+    ulint flags,         /*!< in: if BTR_NO_LOCKING_FLAG bit is
+                         set, does nothing */
+    const rec_t *rec,    /*!< in: record after which to insert */
+    buf_block_t *block,  /*!< in/out: buffer block of rec */
+    dict_index_t *index, /*!< in: index */
+    que_thr_t *thr,      /*!< in: query thread */
+    mtr_t *mtr,          /*!< in/out: mini-transaction */
+    lock_prdt_t *prdt)   /*!< in: Predicates with Minimum Bound
+                         Rectangle */
+{
+  ...
+  /* Only need to check locks on prdt_hash */
+  lock = lock_rec_get_first(lock_sys->prdt_hash, block, PRDT_HEAPNO);
+
+  if (lock != nullptr) {
+    ut_ad(lock->type_mode & LOCK_PREDICATE);
+
+    /* If another transaction has an explicit lock request which locks
+    the predicate, waiting or granted, on the successor, the insert
+    has to wait.
+
+    Similar to GAP lock, we do not consider lock from inserts conflicts
+    with each other */
+
+    const ulint mode = LOCK_X | LOCK_PREDICATE | LOCK_INSERT_INTENTION;
+
+    const lock_t *wait_for =
+        lock_prdt_other_has_conflicting(mode, block, prdt, trx);
+    ...
+```
+
+以及"两个插入意向不互斥"（与 gap lock 同构，`lock0prdt.cc:185-206`）：
+
+```c
+    if (!(type_mode & LOCK_INSERT_INTENTION)) {
+      /* PREDICATE locks without LOCK_INSERT_INTENTION flag
+      do not need to wait for anything. This is because
+      different users can have conflicting lock types
+      on predicates. */
+
+      return false;
+    }
+
+    if (lock2->type_mode & LOCK_INSERT_INTENTION) {
+      /* No lock request needs to wait for an insert
+      intention lock to be removed. This makes it similar
+      to GAP lock, that allows conflicting insert intention
+      locks */
+      return false;
+    }
+```
+
+插入时的调用点（`btr0cur.cc:2752-2765`）：
+
+```c
+  if (!(flags & BTR_NO_LOCKING_FLAG)) {
+    if (dict_index_is_spatial(index)) {
+      lock_prdt_t prdt;
+      rtr_mbr_t mbr;
+
+      rtr_get_mbr_from_tuple(entry, &mbr);
+
+      /* Use on stack MBR variable to test if a lock is
+      needed. If so, the predicate (MBR) will be allocated
+      from lock heap in lock_prdt_insert_check_and_lock() */
+      lock_init_prdt_from_mbr(&prdt, &mbr, 0, nullptr);
+
+      err = lock_prdt_insert_check_and_lock(
+          flags, rec, btr_cur_get_block(cursor), index, thr, mtr, &prdt);
+```
+
+/* 【注】★ 那段注释说明了一个优化：**先用栈上的 MBR 试探一下要不要加锁**，
+   确实需要才在 lock heap 里分配（避免无谓的内存分配）。 */
+
+页锁（防止搜索路径上的页被 shrink，`lock0prdt.cc:746-796`）：
+
+```c
+dberr_t lock_place_prdt_page_lock(const page_id_t &page_id, dict_index_t *index,
+                                  que_thr_t *thr) {
+  ...
+  RecID rec_id(page_id, PRDT_HEAPNO);
+  locksys::Shard_latch_guard guard{UT_LOCATION_HERE, page_id};
+
+  const lock_t *lock =
+      lock_rec_get_first_on_page_addr(lock_sys->prdt_page_hash, page_id);
+
+  const ulint mode = LOCK_S | LOCK_PRDT_PAGE;
+  ...
+```
+
+/* 【注】★ `PRDT_HEAPNO` 是一个**虚拟 heap no**——谓词锁不是锁在某条记录上，
+   而是锁在"页 + 一个约定的 heap no"，即**锁整个页的谓词**。 */
+
+### 查询路径
+
+★ `rtr_search()` **不存在**。真名 `rtr_cur_search_with_match()`（`gis0sea.cc:1486-1812`），
+由 `btr_cur_search_to_nth_level()` 在 R-tree 分支调用（`btr0cur.cc:1369`）：
+
+```c
+    found = rtr_cur_search_with_match(block, index, tuple, page_mode,
+                                      page_cursor, cursor->rtr_info);
+```
+
+**下潜时的模式改写**（`btr0cur.cc:1324-1348`）——这是理解 R-tree 搜索的关键：
+
+```c
+  if (dict_index_is_spatial(index)) {
+    /* Remember the page search mode */
+    search_mode = page_mode;
+
+    /* Some adjustment on search mode, when the
+    page search mode is PAGE_CUR_RTREE_LOCATE
+    or PAGE_CUR_RTREE_INSERT, as we are searching
+    with MBRs. When it is not the target level, we
+    should search all sub-trees that "CONTAIN" the
+    search range/MBR. When it is at the target
+    level, the search becomes PAGE_CUR_LE */
+    if (page_mode == PAGE_CUR_RTREE_LOCATE && level == height) {
+      if (level == 0) {
+        page_mode = PAGE_CUR_LE;
+      } else {
+        page_mode = PAGE_CUR_RTREE_GET_FATHER;
+      }
+    }
+
+    if (page_mode == PAGE_CUR_RTREE_INSERT) {
+      page_mode = (level == height) ? PAGE_CUR_LE : PAGE_CUR_RTREE_INSERT;
+
+      ut_ad(!page_is_leaf(page) || page_mode == PAGE_CUR_LE);
+    }
+```
+
+/* 【注】★ 两条规则：① **非目标层**要找出**所有**与查询 MBR 有交的子树，
+   所以是 CONTAIN/INTERSECT 双判；② **到了目标层（叶子）才退化成 `PAGE_CUR_LE`**。 */
+
+**插入时的子树选择：按"面积扩大最小"**（`gis0sea.cc:1486-1812` 内 `PAGE_CUR_RTREE_INSERT` 分支）：
+
+```c
+        case PAGE_CUR_RTREE_INSERT:
+          double increase;
+
+          cmp = cmp_dtuple_rec_with_gis(tuple, rec, offsets, PAGE_CUR_WITHIN,
+                                        index->rtr_srs.get());
+
+          if (cmp != 0) {
+            double area{0.0};
+            increase = rtr_rec_cal_increase(tuple, rec, offsets, &area,
+                                            index->rtr_srs.get());
+            /* Once it goes beyond DBL_MAX or
+            they are both DBL_MAX, it would not
+            make sense to record such value,
+            just make it DBL_MAX / 2  */
+            if (increase >= DBL_MAX || (increase == 0 && std::isfinite(area))) {
+              increase = DBL_MAX / 2;
+            }
+
+            if (increase < least_inc) {
+              least_inc = increase;
+              best_rec = rec;
+            } else if (best_rec && best_rec == first_rec) {
+              /* if first_rec is set,
+              we will try to avoid it */
+              least_inc = increase;
+              best_rec = rec;
+            }
+          }
+          break;
+```
+
+/* 【注】★ 三点：① 优先"能容纳（WITHIN）"的子树；都不容纳则挑**面积扩大最小**的；
+   ② `increase >= DBL_MAX` 或"increase==0 但 area 有限"这类病态值**统一降为 `DBL_MAX/2`**——
+   防止选出无意义的结果；③ `best_rec == first_rec` 时**刻意避开最左记录**（最左记录有
+   `REC_INFO_MIN_REC_FLAG` 标记，动了它代价大）。 */
+
+非叶层匹配时**记下当时的 SSN** 并加页锁：
+
+```c
+        if (!is_leaf) {
+          ...
+          /* Get current SSN, before we insert
+          it into the path stack */
+          new_seq = rtr_get_current_ssn_id(index);
+
+          rtr_non_leaf_stack_push(rtr_info->path, page_no, new_seq, level - 1,
+                                  0, nullptr, 0);
+          ...
+          if (!srv_read_only_mode && (rtr_info->need_page_lock || !is_loc)) {
+            /* Lock the page, preventing it
+            from being shrunk */
+            lock_place_prdt_page_lock({space, page_no}, index, rtr_info->thr);
+          }
+```
+
+### 行数估算：只读 root 页，按面积占比
+
+`rtr_estimate_n_rows_in_range()`（`gis0rtree.cc:1655-1808`，节选）：
+
+```c
+/** Estimates the number of rows in a given area.
+@param[in]      index   index
+@param[in]      tuple   range tuple containing mbr, may also be empty tuple
+@param[in]      mode    search mode
+@return estimated number of rows */
+int64_t rtr_estimate_n_rows_in_range(dict_index_t *index, const dtuple_t *tuple,
+                                     page_cur_mode_t mode) {
+  /* Check tuple & mode */
+  if (tuple->n_fields == 0) {
+    return (HA_POS_ERROR);
+  }
+
+  switch (mode) {
+    case PAGE_CUR_DISJOINT:
+    case PAGE_CUR_CONTAIN:
+    case PAGE_CUR_INTERSECT:
+    case PAGE_CUR_WITHIN:
+    case PAGE_CUR_MBR_EQUAL:
+      break;
+    default:
+      return (HA_POS_ERROR);
+  }
+  ...
+  block = btr_block_get(page_id, page_size, RW_S_LATCH, UT_LOCATION_HERE, index,
+                        &mtr);
+  page = buf_block_get_frame(block);
+  n_recs = page_header_get_field(page, PAGE_N_RECS);
+  ...
+    } else {
+      switch (mode) {
+        case PAGE_CUR_CONTAIN:
+        case PAGE_CUR_INTERSECT:
+          area += rtree_area_overlapping(index->rtr_srs.get(), range_mbr_ptr,
+                                         field, DATA_MBR_LEN) /
+                  rec_area;
+          break;
+
+        case PAGE_CUR_DISJOINT:
+          area += 1;
+          area -= rtree_area_overlapping(index->rtr_srs.get(), range_mbr_ptr,
+                                         field, DATA_MBR_LEN) /
+                  rec_area;
+          break;
+
+        case PAGE_CUR_WITHIN:
+        case PAGE_CUR_MBR_EQUAL:
+          if (rtree_key_cmp(PAGE_CUR_WITHIN, range_mbr_ptr, DATA_MBR_LEN, field,
+                            DATA_MBR_LEN, index->rtr_srs.get())) {
+            area += range_area / rec_area;
+          }
+
+          break;
+        default:
+          ut_error;
+      }
+    }
+  ...
+  if (!std::isfinite(area)) {
+    return (HA_POS_ERROR);
+  }
+
+  return (static_cast<int64_t>(dict_table_get_n_rows(index->table) * area /
+                               n_recs));
+}
+```
+
+/* 【注】★ 与 B-tree 的 `btr_estimate_n_rows_in_range()` 三点根本差异：
+   ① **只有一个 tuple**（min_key），没有 max_key——空间查询是"一个 MBR + 一个几何谓词"；
+   ② **不下潜**，只 S-latch root 页扫一遍；③ **按面积占比外推**（`重叠面积/子树MBR面积`
+   加权求和，最后 `n_rows * area / n_recs`），而 B-tree 按记录数外推。
+   ⇒ 这说明空间索引的行数估算**比 B-tree 更粗**，且完全依赖 root 页的 MBR 分布。 */
+
+### 系统变量：没有专属变量
+
+★ 实测定论：**不存在任何 R-tree / 空间索引专属的可调系统变量**
+（在 `sql/sys_vars.cc` grep `spatial|geometry|srid|gis` 均 0 命中）。只有两个**只读能力开关**：
+
+```c
+static Sys_var_have Sys_have_geometry(
+    "have_geometry", "have_geometry",
+    READ_ONLY NON_PERSIST GLOBAL_VAR(have_geometry), NO_CMD_LINE);
+```
+
+```c
+static Sys_var_have Sys_have_rtree_keys(
+    "have_rtree_keys", "have_rtree_keys",
+    READ_ONLY NON_PERSIST GLOBAL_VAR(have_rtree_keys), NO_CMD_LINE);
+```
+
+两者恒为 YES（`sql/mysqld.cc:10284-10286`）——编译期决定，无运行时开关：
+
+```c
+  have_geometry = SHOW_OPTION_YES;
+
+  have_rtree_keys = SHOW_OPTION_YES;
+```
+
+/* 【注】★ 所以空间索引**没有可调参数**。要影响它的行为只能靠表定义（SRID）与
+   统计类变量（见 [`stats.md`](stats.md)）。SRS 本身存在
+   `mysql.st_spatial_reference_systems` DD 表里，通过 `fetch_srs(index->srid)` 装载。 */
+
 ## Misc
 
 ### 操作 × 代码路径对照表
@@ -673,27 +1757,49 @@ static Sys_var_have Sys_have_rtree_keys(
 
 > ★ `RTree_inserter::batch_insert()`（`storage/innobase/ddl/ddl0rtree.cc:82`）**确实存在** R-Tree 专用 DDL inserter，但仍是**逐 tuple** `btr_cur_search_to_nth_level(PAGE_CUR_RTREE_INSERT)` + `btr_cur_optimistic_insert`，**不是** B-tree 那种 bulk-page-load（`Btr_bulk`）。⚠️ 不存在 `rtr_build`。
 
-### ★★★ 真名勘误全表
+### ★ R-Tree 与 B-Tree 的结构性差异
 
-| 常见说法 / 想当然 | 8.0.39 真相 |
-|---|---|
-| 有 `enum rtree_search_mode` | **不存在** → `enum page_cur_mode_t`（`page0types.h:176`） |
-| `SEARCH_MODE_*` 系列常量 | **全部不存在** → `PAGE_CUR_CONTAIN/INTERSECT/WITHIN/DISJOINT/MBR_EQUAL/RTREE_INSERT/RTREE_LOCATE/RTREE_GET_FATHER` |
-| "7 种几何谓词" | **不准**：5 个几何谓词 + 3 个内部模式 = **8**。B-Tree 用 1..4，`mode > PAGE_CUR_LE` 即 R-Tree |
-| `rtr_mbr_t` 在 `gis0type.h` | **不在** → server 层 **`sql/gis/rtree_support.h:39`**（MyISAM/InnoDB 共用）；InnoDB 经 `gis0geo.h` 间接 include |
-| `geom0type.h` | **不存在** → `storage/innobase/include/gis0type.h` |
-| MBR 坐标用 4 字节 float | **错**。8 字节 `double`，`mach_double_write` 原样落盘，无压缩 |
-| `PAGE_RTREE_LEVEL` | **不存在** → 复用 `PAGE_LEVEL`（叶=0，语义同 B-Tree） |
-| `PAGE_RTREE_CHILD` | **不存在** → 子页号是 node ptr 记录的**第 2 个字段**（`DATA_SYS_CHILD`，4 字节） |
-| R-Tree 有专属页头字段 | **没有**。唯一"额外"的是 **SSN**，且它**不在 page header**，而是复用 FIL header 的 `FIL_PAGE_FILE_FLUSH_LSN`（`fil0types.h:104`） |
-| `rtr_add_child` / `rtr_attach_child` / `rtr_split_and_insert` / `rtr_adjust_parent_mbr` | **都不存在** → `rtr_ins_enlarge_mbr`（常规插入上溯）/ `rtr_page_split_and_insert` / `rtr_adjust_upper_level`（分裂上溯） |
-| `rtr_page_get_father_node_ptr`（对外） | 只有文件内 `static`（`gis0sea.cc:590`）；对外真名 `rtr_page_get_father_block` |
-| `lock_prdt_set_mbr()` | **不存在** → `lock_init_prdt_from_mbr()` / `lock_prdt_set_prdt()` |
-| `lock_prdt_page_t` | **不存在** → 只有 `lock_prdt_t`（页锁复用同结构，`type_mode` 不同） |
-| 比较函数叫 `cmp_geometry_field` | 只对 `MBR_EQUAL`；真名是 **`cmp_dtuple_rec_with_gis` / `_internal`**（`rem0cmp.cc:544`） |
-| R-Tree 没有 bulk load | **有** `RTree_inserter`（但仍是逐条插入，非 B-tree bulk） |
-| 有 `innodb_rtree_*` 系统变量 | **没有**。唯一相关是只读的 `have_rtree_keys` |
-| `FIL_PAGE_RTREE` 值 | `17854`（= `FIL_PAGE_INDEX` 17855 **减 1**） |
+**① 搜索模式复用同一个枚举。** 没有 `enum rtree_search_mode`，`SEARCH_MODE_*` 系列常量也不存在——
+全部并入 `enum page_cur_mode_t`（`page0types.h:176`）：5 个几何谓词
+（`PAGE_CUR_CONTAIN/INTERSECT/WITHIN/DISJOINT/MBR_EQUAL`）+ 3 个内部模式
+（`RTREE_INSERT/RTREE_LOCATE/RTREE_GET_FATHER`）。B-Tree 只用 1..4，
+**`mode > PAGE_CUR_LE` 即 R-Tree**。
+
+**② MBR 是 8 字节 double，不是 float。** `rtr_write_mbr()` 用 `mach_double_write` 原样落盘，
+32 字节无压缩。结构体 `rtr_mbr_t` 定义在 **server 层 `sql/gis/rtree_support.h:39`**
+（MyISAM/InnoDB 共用），不在 `gis0type.h`；InnoDB 经 `gis0geo.h` 间接 include。
+
+**③ R-Tree 页没有专属页头字段。** `PAGE_RTREE_LEVEL` / `PAGE_RTREE_CHILD` **都不存在**——
+层级复用 `PAGE_LEVEL`（叶=0，语义同 B-Tree），子页号是 node ptr 记录的**第 2 个字段**
+（`DATA_SYS_CHILD`，4 字节）。唯一"额外"的是 **SSN**，且它不在 page header，
+而是复用 FIL header 的 `FIL_PAGE_FILE_FLUSH_LSN`。
+
+**④ 上溯函数的真名。** `rtr_add_child` / `rtr_attach_child` / `rtr_split_and_insert` /
+`rtr_adjust_parent_mbr` **都不存在**；真名是 `rtr_ins_enlarge_mbr()`（常规插入上溯）、
+`rtr_page_split_and_insert()`、`rtr_adjust_upper_level()`（分裂上溯）。
+找父节点的对外入口是 `rtr_page_get_father_block()`（`rtr_page_get_father_node_ptr` 是文件内 `static`）。
+
+**⑤ 页内只能线性扫描，与"没有 gap lock"是同一件事的两面。** `cmp_dtuple_rec_with_gis()`
+对 5 个几何谓词只返回 **`0/1`（命中/不命中）**——**没有"大于/小于"**。
+既无法二分定位，也就**不存在可定义的记录区间**。只有 `MBR_EQUAL` 走 `cmp_geometry_field()`
+返回三值（先比左下角 `(xmin,ymin)`，再比右上角 `(xmax,ymax)`），但那只为排序定位，不构成 gap 语义。
+
+**⑥ `MBRContains` → `PAGE_CUR_WITHIN`、`MBRWithin` → `PAGE_CUR_CONTAIN` 的"反序"是设计使然。**
+源码注释明说 *"both MyISAM and Innodb implement this function in reverse order"*——
+range tuple 放常量侧 MBR、记录放被索引列 MBR，主宾关系天然相反。
+而 `Overlaps` / `Touches` / `Crosses` 三个**都退化成 `INTERSECT`**，MBR 层面无法区分，只能靠几何函数二次过滤。
+
+**⑦ 非叶层判断比叶层宽松。** `CONTAIN` / `INTERSECT` / `MBR_EQUAL` 三种模式在非叶层
+**都要先试 CONTAIN 再补试 INTERSECT**（见前文 `rtr_cur_search_with_match`）——
+因为父 MBR 是子树的**包络**，命中条件是"子树**可能**相交或被包含"，宁可多下潜也不能漏。
+`LOCATE` 在非叶层直接改写成 `WITHIN`；叶层 `INSERT` 降级成 `PAGE_CUR_LE`。
+
+**⑧ 锁与比较的命名。** `lock_prdt_set_mbr()` **不存在** →
+`lock_init_prdt_from_mbr()` / `lock_prdt_set_prdt()`；`lock_prdt_page_t` **不存在**——
+页锁复用同一个 `lock_prdt_t` 结构，靠 `type_mode` 区分（`LOCK_PREDICATE` vs `LOCK_PRDT_PAGE`）。
+比较函数的真名是 `cmp_dtuple_rec_with_gis` / `_internal`（`rem0cmp.cc:544`）。
+
+**⑨ bulk load。** R-Tree **有** `RTree_inserter`，但仍是**逐条插入**，不是 B-Tree 那种 bulk load。
 
 **★ 四个结构性事实**
 

@@ -2307,7 +2307,7 @@ bool acquire_shared_backup_lock(THD *thd, ulong lock_wait_timeout,
                                                    : find_in_hash(req);
 ```
 
-**⑦ `m_tickets` 链表是"时间逆序"的**（`push_front`）——所以 `release_locks_stored_before(duration, sentinel)` 从 front 一路 pop 到 sentinel 就等价"释放 savepoint 之后的所有锁"。
+**⑦ `m_ticket_store` 每个 duration 的 ticket 链表是"时间逆序"的**（`MDL_ticket_store::push_front`）——所以 `release_locks_stored_before(duration, sentinel)` 从 front 一路 pop 到 sentinel 就等价"释放 savepoint 之后的所有锁"。
 
 **⑧ `MDL_wait` 不是全局条件变量**——**每个 `MDL_context` 各持一个**（含自己的 `mysql_mutex_t` + `mysql_cond_t`）。
 

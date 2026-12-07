@@ -18,7 +18,10 @@
 query/09  RowIterator 框架
               │
               ├─ 排序/物化      → 01_filesort.md
-              ├─ 内部临时表      → 07_temptable.md
+              ├─ 内部临时表（跨层）    → 07_temptable.md
+              │      ├─ TempTable 引擎自身 → 07_temptable_engine.md
+              │      ├─ MEMORY 引擎自身   → 07_memory_engine.md
+              │      └─ 两引擎横向对照   → 07_engine_comparison.md
               ├─ 子查询运行期    → 02_subquery_runtime.md
               ├─ CTE           → 03_cte.md
               ├─ 窗口函数       → 04_window_function.md
@@ -47,8 +50,13 @@ query/09  RowIterator 框架
 | [03_cte.md](03_cte.md) | CTE（含递归）：merge/materialize 决策、递归收敛循环 |
 | [04_window_function.md](04_window_function.md) | 窗口函数执行内部：流式 vs 缓冲、frame 语义 |
 | [05_join_buffer.md](05_join_buffer.md) | join buffer：BNL 改 hash join、BKA、build/probe/spill |
-| [07_temptable.md](07_temptable.md) | 内部临时表：TempTable 的 Row/Cell 与标准容器索引、RAM→mmap→InnoDB 四级降级链、`create_tmp_table` 的 hash_field 与四类键、共享物化与降级时换 handler |
+| [07_temptable.md](07_temptable.md) | 内部临时表**跨层载体**：RAM→mmap→InnoDB 四级降级链、error=135 协议语义、`create_ondisk_from_heap` 换内脏、`create_tmp_table` 的 hash_field 与四类键、共享物化与各算子的使用 |
+| [07_temptable_engine.md](07_temptable_engine.md) | **TempTable 引擎自身**（9771 行）：WL#8117 奠基设计；Storage 分页 deque / Block-Chunk-Header bump allocator / Allocator 两策略与 shared_ptr kludge；★ **mmap 中间层专章**（`fetch()` 全链路 `O_TMPFILE`+`my_fallocator(0xa)`+`MAP_SHARED`+立即 `my_close`、`Source`→`Header`、两级配额状态机与水位回落、PFS 双 key、与真落盘 InnoDB 的本质区别）；Cell-Column-Row-Indexed_cells 字节布局；三种 Index 与 Cell_calculator 接 `CHARSET_INFO`；分片 KV store、lock-free 池、handler 契约；★ 历史 bug（#27978968 / #102468 / #31091089 / #33242407）与 WL 全表 |
+| [07_memory_engine.md](07_memory_engine.md) | **MEMORY(HEAP) 引擎自身**（5226 行）：`HP_SHARE`/`HP_BLOCK` 分层 `HP_PTRS` 树与 O(1) 地址换算；定长行 + 删除标记 + `del_link` 空闲链；★ **线性哈希完整实现**（`hp_write_key` Litwin 桶分裂逐段拆解 / `hp_delete_key` 末尾回填与 `hp_movelink` / `heap_write` 回滚差异 / 复杂度总表）；BTREE 实为 `mysys/tree.cc` TREE；`ha_heap` 契约与 `max_heap_table_size` 换算；★ M1~M7 历史问题、有编号 bug、MTR 实证、8.0 版本演进 |
+| [07_engine_comparison.md](07_engine_comparison.md) | **两引擎横向对照**：引擎选择决策与 8.0.2 默认变更、可量化对照表、五变量适用矩阵、迁移时静默改变的行为、设计前提 vs 真 bug 分类、性能回归的版本决策（Bug#98782/99593/107700）、MTR/gunit 覆盖不对称、八条研发结论 |
 | [08_materialization.md](08_materialization.md) | 物化：MaterializeIterator、LIMIT 内建、invalidators |
+| [09_parallel_execution.md](09_parallel_execution.md) | 并行执行：MySQL 为什么没有查询内并行、InnoDB 并行读（work-stealing 队列 + 惰性 split）完整剖析；四家开源实现代码级对照——PostgreSQL Gather/GatherMerge/并行扫描分片/DSM+tuple queue、DuckDB pipeline 执行循环 + 行组领取、OceanBase PX 的 DFO 下发与 Granule 双模式、ClickHouse Processor 图的 `updateNode` 调度 |
+| [10_parallel_query_design.md](10_parallel_query_design.md) | MySQL 8.0.39 并行查询**设计方案 v2**：DFO + Exchange 架构、并行化 pass（扫描/聚合/排序/UNION/LIMIT 切分点）、worker 重新优化 + 计划结构等价校验、执行期动态分区、两阶段聚合与 Item 树改写、gather/merge Exchange 与背压、代价与开关、灰度回滚、P1/P2/P3 路线 |
 | [06_rollup.md](06_rollup.md) | ROLLUP：多层聚合与分组列 NULL 化 |
 
 ---

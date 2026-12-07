@@ -5,7 +5,7 @@
 ## 目录
 
 - [这个目录讲什么](#这个目录讲什么)
-- [一图看懂：6 层中间表示](#一图看懂6-层中间表示)
+- [一图看懂：阶段 → IR → 文档](#一图看懂阶段--ir--文档)
 - [到底有几棵树](#到底有几棵树)
 - [完整主链调用栈](#完整主链调用栈)
 - [文件索引](#文件索引)
@@ -208,7 +208,8 @@ sql/sql_parse.cc:2522  thd->mem_root->ClearForReuse()   ← Parse Tree 在此"�
 
 | 文件 / 目录 | 说明 |
 |------|------|
-| **[runtime/](runtime/README.md)** | 执行期专题：filesort、临时表、子查询运行期、CTE、窗口函数、join buffer、ROLLUP |
+| [11_parse_tree.md](11_parse_tree.md) | Parse Tree 节点族：`PT_*` / `PTI_*` 的完整剖析（语法形状 → 语义形状） |
+| **[runtime/](runtime/README.md)** | 执行期专题：filesort、临时表、子查询运行期、CTE、窗口函数、join buffer、ROLLUP、并行执行（MySQL 现状 + PG/DuckDB/OB/CH 对照） |
 
 ---
 

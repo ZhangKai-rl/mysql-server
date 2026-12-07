@@ -1,13 +1,14 @@
 # InnoDB 表空间物理结构与空间管理深度解析
 
-> 基于 MySQL 8.0.39 源码，涵盖两部分：**物理结构**——表空间的四级结构（表空间 → 段 → 区 → 页）、三类管理结构的逐字节布局（FSP header 112B / XDES 40B / inode 192B / fseg header 10B）、**segment header → inode → fseg** 的完整解析链路、extent 与页的两级分配算法（`fseg_alloc_free_page_low` 七分支 / `fsp_alloc_free_page` / `fsp_free_page` / lease 机制 / reserve factor）；**碎片度量**——`DATA_FREE` / `FREE_EXTENTS` 的计算链路与两层碎片辨析。
+> 基于 MySQL 8.0.39 源码，涵盖两部分：**物理结构**——表空间的四级结构（表空间 → 段 → 区 → 页）、三类管理结构的逐字节布局（FSP header 112B / XDES 40B / inode 192B / fseg header 10B）、**segment header → inode → fseg** 的完整解析链路、extent 与页的两级分配算法（`fseg_alloc_free_page_low` 七分支 / `fsp_alloc_free_page` / `fsp_free_page` / lease 机制 / reserve factor）、**extent 六状态全生命周期状态机与完整生命周期实例**（含 INODE 页的自举问题）；**碎片度量**——`DATA_FREE` / `FREE_EXTENTS` 的计算链路与两层碎片辨析。
 >
-> **边界**：本篇讲**空间管理与分配**（页之上）。页的通用布局与全页类型清单见 [`page_structure.md`](page_structure.md)；行的物理格式见 [`record.md`](record.md)；LOB 专用页见 [`lob.md`](lob.md)；页内合并（`MERGE_THRESHOLD`）属 B-tree 页机制。
+> **边界**：本篇讲**空间管理与分配**（页之上）。页的通用布局与全页类型清单见 [`page_structure.md`](page_structure.md)；行的物理格式见 [`record.md`](record.md)；LOB 专用页见 [`lob.md`](lob.md)；undo 表空间特有的页 3 / RSEG_ARRAY 与 rseg 目录见 [`../undo_log.md`](../undo_log.md)；页内合并（`MERGE_THRESHOLD`）属 B-tree 页机制。
 
 ## 目录
 
 - [概述](#概述)
 - [理论基础](#理论基础)
+  - [**★★ 两个最根本的问题：为什么要 extent、为什么要 fseg**](#-两个最根本的问题为什么要-extent为什么要-fseg)
 - [核心实现](#核心实现)
   - [**★ 物理层级总览：record → page → extent → fseg → tablespace → file**](#物理层级总览record--page--extent--fseg--tablespace--file)
   - [Fil 层内存对象 / 表空间分类与 space_id](#内存中的表空间fil-层的四级对象)
@@ -19,6 +20,7 @@
   - [分配算法（二）：fsp_alloc_free_page](#分配算法二fsp_alloc_free_page--碎片页的借与还)
   - [分配算法（三）：fseg_alloc_free_extent](#分配算法三fseg_alloc_free_extent--段从表空间要-extent)
   - [分配算法（四）：fseg_mark_page_used](#分配算法四fseg_mark_page_used--置位与链表迁移)
+  - [**★ 全生命周期状态机 + 生命周期实例**](#-全生命周期状态机六状态总图与一个完整实例)
   - [段内 FREE 链填充与 reserve factor](#段内-free-链的填充与-reserve-factor-计算)
   - [表空间扩展与 fsp_fill_free_list](#表空间扩展与-fsp_fill_free_list)
   - [FSP_FLAGS 位域](#fsp_flags-位域一个-32-位承载表空间所有属性)
@@ -294,6 +296,144 @@ space_id 是 32 位，8.0 把高地址段划作特殊用途（`dict0dict.h` / `t
 
 ## 理论基础
 
+### ★★ 两个最根本的问题：为什么要 extent、为什么要 fseg
+
+在谈各种细节权衡之前，先回答最基础的一问：页之上为什么要再套 **extent** 和 **fseg** 两层？
+
+一句话概括二者分工：**extent 回答"一次批发多少"（空间管理粒度），fseg 回答"这块地归谁"（归属与回收单位）**。但这只是现象，底下压着两套各自独立的经典理论——**动态存储分配**与**外存 I/O 复杂度**管 extent，**区域式内存管理**管 fseg。
+
+#### 理论定位：这是操作系统"段页式"在文件空间上的复刻
+
+InnoDB 的三层空间管理不是独创，它与操作系统内存管理的**分页 / 分段**之争一一对应：
+
+| | 分页（paging） | 分段（segmentation） |
+|---|---|---|
+| 粒度 | **固定**大小 | **可变**，按逻辑对象 |
+| 地址翻译 | 算术可计算（移位+掩码） | 必须查段表 |
+| 碎片 | 只有内部碎片 | 产生外部碎片 |
+| 语义 | 无（纯物理切分） | 有（对应一个逻辑实体） |
+| **InnoDB 对应物** | **extent**（64 页定长，`xdes_calc_descriptor_page` 一次 `ut_2pow_round` 定位） | **fseg**（按索引创建，必须经 inode 间接寻址） |
+
+所以 InnoDB 走的是 Multics / x86 那条 **段页式（segmented paging）** 路线：**上层按逻辑对象分段（fseg），下层按定长单位分页（extent/page）**。这也解释了为什么 extent 的 XDES 能"算"出来而段 inode 只能"查"——定长静态分区天然可计算，动态逻辑对象只能索引。
+
+命名也是直接借来的：**`fseg_inode_t` 的 "inode" 就是 Unix 文件系统的 inode**——一个定长元数据结构，描述一个逻辑对象占有哪些物理块，自身存放在专门的 inode 页里并由链表管理空闲槽位。InnoDB 的段 inode 与 Unix inode 在职责、定长性、集中存放三点上完全同构。
+
+#### extent 的理论依据（一）：动态存储分配的碎片界
+
+空间分配本质是**动态存储分配问题**（Dynamic Storage Allocation，Knuth《TAOCP》Vol.1 §2.5），该问题的最优解已被证明是 NP-hard，所有实用分配器都是启发式。两个经典结论直接决定了 InnoDB 的选择：
+
+**① Robson 界（Robson, JACM 1971 / 1974）**：任何在线分配器，最坏情况所需空间约为 `M · log₂(n)` 量级——其中 `M` 是峰值活跃需求，**`n` 是最大块与最小块的尺寸之比**。关键推论：**碎片上界随"块尺寸的动态范围"对数增长**。想压低碎片，最有效的手段不是换更聪明的算法，而是**限制粒度的种类数**。
+
+InnoDB 的回应就是把 `n` 压到极小——只有**两档**：单页（碎片页）与 64 页（extent）。`n = 64`，`log₂(64) = 6`，碎片上界被钉死在一个很小的常数倍上。这是"两档分配"最硬的理论依据，比"小表省空间"的直觉理由根本得多。
+
+**② Knuth 的 50% 规则**（同上）：first-fit 类分配器在稳态下，空闲块数约为已用块数的一半。意味着**逐页管理时，空闲块元数据本身就是一笔与数据同量级的开销**——这正是下面那张元数据对比表的理论来源，而不是巧合。
+
+由此得到 extent 的第一组工程后果：
+
+- **元数据降一个数量级**：XDES 用 **40B** 描述 **64 页**；逐页跟踪则每页至少一个 12B 的 FLST 节点才能挂进空闲链（64 页 = 768B，约 **19 倍**）。
+
+  | 管理方式 | 100GB 表空间（16K 页 = 655 万页）的元数据 |
+  |---|---|
+  | extent 粒度（XDES 40B / 64 页） | 102,400 个 XDES ≈ **4 MB** |
+  | 逐页粒度（每页 12B 链表节点） | 655 万节点 ≈ **75 MB** |
+
+  元数据自身也要占页、进 buffer pool、写 redo——省下的不只是磁盘。
+
+- **分配/释放是 O(1) 整块操作**：extent 在链表间摘挂（`flst_add_last` / `flst_remove`），释放时 `xdes_init` 一次复位整个描述符，都不触碰其中 64 个页。
+
+**代价是内部碎片**：分配粒度变粗，一张只有几行的小表若独吞整个 extent 要浪费 96%+。**内部碎片与外部碎片不可同时消除**，分档（size class）是这条帕累托前沿上的标准解——与 slab allocator（Bonwick, USENIX 1994）的"按大小分类缓存"、buddy system 的"二分切分"同源。InnoDB 的「碎片页」那一层就是这个分档策略的小粒度一端（详见下节）。
+
+#### extent 的理论依据（二）：外存 I/O 模型里的"放大 B"
+
+第二套理论来自外存算法的 **I/O 复杂度模型**（Aggarwal & Vitter, CACM 1988）。该模型用三个参数刻画外存算法：`N`（数据量）、`M`（内存量）、**`B`（一次 I/O 传输的块大小）**，并给出下界：
+
+```
+扫描：Θ(N/B)          排序：Θ((N/B) · log_{M/B}(N/B))
+```
+
+**所有外存算法的复杂度都反比于 `B`。** 而 `B` 不是由页大小决定的——它由"一次 I/O 实际能连续读到多少"决定。extent 的深层意义正在于此：**它把有效的 `B` 从 1 页放大到 64 页**，前提是 extent 内的页物理连续（`btr0btr.cc:80`："to make them consecutive on disk if possible"）。
+
+这不是推测，InnoDB 的预读机制把这个常数写死了（`buf0buf.cc:296-297`）：
+
+```cpp
+/** Number of pages to read ahead */
+static const ulint BUF_READ_AHEAD_PAGES = 64;        // ★ == FSP_EXTENT_SIZE（16K 页）
+```
+
+`buf_pool->read_ahead_area` 由它算出，而 `buf_read_ahead_linear` 正是**以这个区域为单位**判断"是否触发整区预读"（`buf0rea.cc:362-367` 用 `low/high` 把页号对齐到区边界，只在**边界页**上触发）。
+
+更有力的一处铁证在 `buf0buf.ic:823-825`——**buffer pool 实例的选择故意丢弃页号低 6 位**：
+
+```cpp
+/* 2log of BUF_READ_AHEAD_AREA (64) */
+page_no_t ignored_page_no = page_id.page_no() >> 6;   // 2^6 = 64 = extent 页数
+page_id_t id(page_id.space(), ignored_page_no);
+```
+
+效果是**同一个 extent 的 64 个页必然落在同一个 buffer pool 实例**——否则整 extent 预读会被拆到多个实例、各自持锁，批量读的意义就没了。从 XDES 的 40 字节，到 buffer pool 实例的哈希函数，`64` 这个数贯穿始终：**extent 是 InnoDB 在 I/O 模型中实际的 `B`**。
+
+#### fseg 的理论依据：区域式内存管理（region-based）
+
+如果说 extent 解决"怎么高效切分空间"，fseg 解决的是另一个正交问题：**生命周期管理**。它对应的理论是 **region-based memory management**（Hanson, *Software: Practice & Experience* 1990；Tofte & Talpin, *Information and Computation* 1997）。
+
+该理论的核心主张：**把生命周期相同的对象分配在同一个 region 里，整个 region 一次性释放**。相比逐对象回收，它把释放从 O(n) 降到 O(1)，且不产生区域内碎片。
+
+InnoDB 的 fseg 就是 region 的精确实例——一个索引的所有叶子页生命周期完全一致（随 `CREATE INDEX` 生、随 `DROP INDEX` 灭）。源码把这个假设写进了注释（`fsp0fsp.h:197-200`）：
+
+```
+Segment inode which is created for each segment in a tablespace. NOTE: in
+purge we assume that a segment having only one currently used page can be
+freed in a few steps, so that the freeing cannot fill the file buffer with
+bufferfixed file pages.
+```
+
+**与另外两条技术路线的对比**，更能看清为什么选 region：
+
+| 回收策略 | 代价 | 为何不适合 |
+|---|---|---|
+| 逐页引用计数 | 每页一个计数器 + 每次引用变更要写 redo | 空间与写放大都不可接受 |
+| 标记-清除（GC） | 需遍历所有存活对象 ⇒ **扫完整棵 B+ 树** | DROP 一个亿行索引要先扫全表 |
+| **region（fseg）** | 顺 inode 三链表摘挂，**不碰树结构** | ✔ 数据库的空间回收本就是显式、批量的 |
+
+数据库的回收时机是**显式且批量**的（DROP/TRUNCATE），这与 region 模型"程序员显式指定区域边界"的前提完全吻合——所以不需要 GC 那套追踪可达性的机制。
+
+**两段分离 = 分代假设的同构应用。** 每个索引拆成 `PAGE_BTR_SEG_LEAF` / `PAGE_BTR_SEG_TOP` 两个段，其理论依据与 GC 的**分代假设**（Ungar, generation scavenging, 1984）同构：**把行为特征不同的对象分区管理，各用最优策略**。
+
+| | 叶子段（LEAF） | 非叶段（TOP） |
+|---|---|---|
+| 增长 | 随数据量**线性** | 随树高**对数** |
+| 访问模式 | 范围扫描（强顺序性） | 自顶向下定位（随机、但热、易全驻内存） |
+| 对连续性的需求 | **极高**（直接决定扫描是顺序还是随机 I/O） | 低 |
+
+混在一个段里，非叶页会周期性地插进叶子页序列中间，**打断叶子段的物理连续性**——也就是打断了上面说的"有效 `B`"。两段分离是为了保住 extent 带来的那个 `B`。
+
+**fseg 的另外两项作用**（工程层）：
+
+- **分配策略需要作用域**：`fseg_alloc_free_page_low` 的七分支所依赖的 hint、方向（FSP_UP/DOWN）、保留因子全是段级概念。`fseg_reserve_pct` 的定义直接以段为分母（`fsp0fsp.h:259-265`：*"x is the number of free pages in the segment, and y is the total number of pages in the segment"*）——没有段，"给这棵树留 12.5% 空闲页以备分裂"无处安放。
+- **段内三链表**（`FSEG_FREE` / `FSEG_NOT_FULL` / `FSEG_FULL`）把自己名下的 extent 按占用度分档，取链头即 O(1)，不必扫描全部 extent。
+
+**代价**：每段一个 192B inode（还占 inode 页槽位），**再小的索引也要 2 个段**——索引多的小表元数据开销明显。
+
+#### 三个"魔数"的理论来源
+
+这套设计里的常数不是拍脑袋，各有出处：
+
+| 常数 | 值 | 理论依据 |
+|---|---|---|
+| `FSP_EXTENT_SIZE` | 1MB（16K 页 = 64 页） | 磁盘**寻道+旋转延迟被传输时间摊薄**的拐点。固定 1MB 而非固定页数——所以 32K 页时是 64 页=2MB、64K 页时 64 页=4MB，字节数才是被守住的那个量 |
+| `FSEG_FRAG_ARR_N_SLOTS` | 32 = `FSP_EXTENT_SIZE / 2` | 分档策略的小粒度端上界：**小段最多占半个 extent 的页数**，把小对象的内部碎片锁在 50% 以内 |
+| `FSEG_RESERVE_PCT_DFLT` | 12.50% = 1/8 | B+ 树分裂需就近空闲页；等价于为"写放大"预留的空间预算——与 LSM 的 space amplification 预算是同一类参数 |
+
+#### 这套理论什么时候失效
+
+判据要配反例，三个边界场景：
+
+1. **大量小表**：每表至少 2 个段 + 若干碎片页。extent 的规模经济在"表 ≫ 1MB"时才成立；几百张几行的小表上，元数据占比可能超过数据本身。
+2. **极度碎片化的表空间**：extent-based 分配的元数据优势建立在"连续区段数 ≪ 块数"之上（这也是 ext4 extent tree / XFS 相对 ext2 间接块的理论优势来源）。一旦空间被切得七零八落、每个 extent 只剩零星空页，XDES 的 40B 反而比裸页指针更贵——**退化时 extent 不如逐页管理**。
+3. **SSD / NVMe 上连续性收益衰减**：`B` 放大的收益源自机械盘的寻道成本。随机读接近顺序读时，extent 的第二条理论依据（I/O 模型）被削弱，只剩第一条（元数据与碎片界）仍然成立。这也是为什么现代 KV 存储（LSM 树）敢用完全不同的空间布局。
+
+> **两层缺一不可**：只有 extent 没有 fseg → 空间分配高效但无归属，批量回收与聚集都做不到；只有 fseg 没有 extent → 有归属但元数据爆炸（Robson 界失守）、且失去物理连续性（有效 `B` 退回 1 页）。
+
 ### 设计思想与权衡
 
 **1. 为什么 extent 和 segment 之间还要插一层"碎片页"？**
@@ -333,9 +473,19 @@ InnoDB 不维护"每张表当前有多少字节没被数据占用"的精确数�
 
 ### 理论溯源
 
-- **伙伴/分档分配**：碎片页（小粒度）+ 整 extent（大粒度）的两档分配，与 slab/buddy allocator 的"按大小分类、整块切分"思想同源，只是粒度只有两档。
-- **侵入式链表（FLST）**：链表节点内嵌在被管理对象（XDES、inode）里——零额外堆内存、节点与数据同页（崩溃一致性好写）。redo/undo 链表同构。
-- **空间管理粒度 = extent**：与 Oracle 的 extent 概念同源。释放/分配都以 extent 为单位，free extent 用 `FSP_FREE` 链表串联，避免逐页跟踪的高开销。
+论证过程见本章开头「两个最根本的问题」，此处只做索引：
+
+| 理论 / 论文 | 核心主张 | 源码落点 |
+|---|---|---|
+| **动态存储分配**（Knuth《TAOCP》Vol.1 §2.5） | 最优分配 NP-hard，实用分配器皆为启发式；first-fit 稳态下空闲块数 ≈ 已用块数的一半（**50% 规则**） | 两档分配 + 段内三链表按占用度分桶；逐页管理会让空闲块元数据与数据同量级 |
+| **Robson 界**（Robson, JACM 1971 / 1974） | 在线分配器最坏空间 ≈ `M·log₂(n)`，`n` = 最大块/最小块之比 ⇒ **压缩粒度种类比换算法更有效** | 粒度只有两档（1 页 / 64 页），`n=64` ⇒ 碎片上界被钉在小常数倍 |
+| **分档缓存 / slab**（Bonwick, USENIX 1994）、**buddy system** | 按大小分类，小对象走小粒度、大对象走整块切分 | 碎片页（`FSEG_FRAG_ARR`，≤32 页）↔ 整 extent 两档；压缩页的 `buf_pool->zip_free` 是真 buddy |
+| **外存 I/O 复杂度模型**（Aggarwal & Vitter, CACM 1988） | 扫描 `Θ(N/B)`、排序 `Θ((N/B)log_{M/B}(N/B))` ⇒ **一切外存算法反比于块传输大小 `B`** | extent 把有效 `B` 从 1 页放大到 64 页：`BUF_READ_AHEAD_PAGES=64`（buf0buf.cc:297）、`buf_pool_get` 丢弃页号低 6 位使整 extent 同属一个 BP 实例（buf0buf.ic:823） |
+| **区域式内存管理**（Hanson, SP&E 1990；Tofte & Talpin, Inf.&Comp. 1997） | 生命周期相同的对象归入同一 region，**整区一次性释放**，O(1) 且无区内碎片 | fseg = region：`fseg_free_step` 顺 inode 三链表回收，**不遍历 B+ 树**；`fsp0fsp.h:197` 注释写明该前提 |
+| **分代假设**（Ungar, generation scavenging 1984） | 按行为特征分区，各用最优策略 | 每索引拆 `PAGE_BTR_SEG_LEAF` / `PAGE_BTR_SEG_TOP` 两段：线性增长+强顺序性 vs 对数增长+随机访问 |
+| **段页式内存管理**（Multics / x86） | 上层按逻辑对象分段，下层按定长单位分页 | fseg（逻辑、查 inode）+ extent/page（定长、算术定位）；`fseg_inode_t` 的 "inode" 直接借自 Unix 文件系统 |
+| **extent-based 文件系统**（ext4 extent tree、XFS、NTFS runs；Oracle segment/extent/block） | 元数据从 `O(块数)` 降到 `O(连续区段数)` | `FSP_FREE` 链表串 free extent；Oracle 三层与 InnoDB 的 fseg/extent/page 一一对应 |
+| **侵入式链表（FLST）** | 节点内嵌于被管理对象 ⇒ 零额外堆内存、节点与数据同页（崩溃一致性好写） | `XDES_FLST_NODE`（XDES 内）、`FSEG_INODE_PAGE_NODE`（inode 页内）；redo/undo 链表同构 |
 
 ### 算法与数据结构
 
@@ -1518,6 +1668,90 @@ fseg_inode.write_not_full_n_used(not_full_n_used);
 
 ★ 这就是"归还方向"的代码证据（呼应 `fseg_free_page_low` 注释原文："即使 extent 空了也是移动到 fsp_free/fsp_free_frag，而不是 fseg free！"）：段释放页后，**extent 全空时直接还给表空间**（`fsp_free_extent`），**从不退回段内 `FSEG_FREE` 链**。段内 FREE 链只有"进"（`fseg_fill_free_list` 一次预存 4 个连续 extent），没有"回"口。
 
+### ★★ 全生命周期状态机：六状态总图与一个完整实例
+
+前面把分配、回收、lease、预留逐个拆开讲了，这里把**分散在各处的迁移合并成一张总图**，再走一遍完整生命周期，作为收口。
+
+#### extent 六状态总迁移图
+
+```
+                    ┌─────────────────────────────────────────────────┐
+                    │  XDES_NOT_INITED (0)  文件已扩展但元数据未写       │
+                    └──────────────────────┬──────────────────────────┘
+                                           │ fsp_fill_free_list()
+                                           │ + xdes_init()  [挂 FSP_FREE]
+                                           ▼
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │  XDES_FREE (1)          整 extent 空闲，在 FSP_FREE 链                │
+   └──┬────────────────────┬────────────────────────────┬─────────────────┘
+      │ fseg_alloc_free_   │ fsp_alloc_free_page()      │ 租借失败 /
+      │ extent()           │ 段初期逐页借碎片页           │ 无需租借
+      │ 整 extent 给段      │                            │
+      ▼                    ▼                            │
+ ┌─────────────────┐  ┌──────────────────────────┐       │
+ │ XDES_FSEG (4)   │  │ XDES_FREE_FRAG (2)       │◄──────┘
+ │ 整 extent 归段   │  │ 碎片 extent，可逐页借出    │  fsp_alloc_xdes_free_frag()
+ │                 │  │ 页 0/1 = XDES + ibuf     │  (8.0 lease：整 extent 借给段)
+ │  → FSEG_FREE    │  └──┬────────────────────┬───┘
+ │  → NOT_FULL     │     │ 借满                │ lease
+ │  → FULL         │     ▼                    ▼
+ └─────────────────┘  ┌───────────────┐  ┌──────────────────────┐
+                      │XDES_FULL_FRAG │  │ XDES_FSEG_FRAG (5)   │
+                      │ (3) 已借满     │  │ 租借给段，段用页 2~63 │
+                      └───────────────┘  └──────┬───────────────┘
+                                                 │ n_used 降到 2
+                                                 │ (=XDES_FRAG_N_USED)
+                                                 │ ⇒ 视同全空
+                                                 ▼
+                                        ┌──────────────────────┐
+                                        │ fsp_free_extent()    │
+                                        │ 归还表空间            │
+                                        └──────────────────────┘
+```
+
+**三条必须记住的不变量**：
+
+1. **`FSEG_FREE` 链只进不出**。段内预存的空闲 extent 只由 `fseg_fill_free_list` 写入（一次最多 `FSEG_FREE_LIST_MAX_LEN=4` 个）；而段释放页时若 extent 全空，走的是 `fsp_free_extent` **直接还给表空间**，**从不退回** `FSEG_FREE`。所以段内 FREE 链是"预存缓存"而不是"回收池"。
+2. **段内三链只管 `XDES_FSEG` 与 `XDES_FSEG_FRAG`**。碎片页（段内 ≤32 页的部分）根本不进任何 extent 链，只在 inode 的 `FSEG_FRAG_ARR` 槽位里。
+3. **lease 的"空"不是 0 而是 2**。租借 extent 的页 0/1 是 FSP 自己的 XDES 页与 ibuf bitmap 页，段用完后 `n_used` 剩 `XDES_FRAG_N_USED=2`，代码把它**视同全空**才能触发归还。
+
+#### 一个完整生命周期实例
+
+以 `CREATE TABLE t(...)` 建一个二级索引，插入到 300 万行，再 `DROP TABLE`，逐阶段看状态怎么走：
+
+| 阶段 | 动作 | extent 状态 | 说明 |
+|---|---|---|---|
+| **① 建表** | `fsp_header_init` 初始化页 0/1/2/3 | 首个 extent → `FREE_FRAG` | 固定的 XDES 页+ibuf 页被占，故是碎片 extent |
+| **② 分配 INODE 页** | `fsp_alloc_seg_inode_page` → **`fsp_alloc_free_page()`** | 从 ① 的 `FREE_FRAG` 里逐页借 | ★ 自举见下 |
+| **③ CREATE INDEX** | `fseg_create_general` ×2（先 TOP 后 LEAF） | 预留 2 extent；各占 1 个 inode | 段此时 `reserved` 很小 |
+| **④ 插入初期** | `used < 32` 走碎片页 | 段内 `FSEG_FRAG_ARR` 逐页从 `FREE_FRAG` 借 | 不占整 extent，避免小表浪费 |
+| **⑤ 越过 32 页** | `fseg_alloc_free_extent` | `FREE → FSEG`，进 `FSEG_NOT_FULL` | 开始按整 extent 批量增长 |
+| **⑥ 段长大** | 每次分配顺带 `fseg_fill_free_list` | 满足 `reserved ≥ 40 extent` 后预存 4 个到 `FSEG_FREE` | 预存保证后续分配不必每次都找表空间 |
+| **⑦ 满 extent** | 64 页用满 | 迁到 `FSEG_FULL`，`not_full_n_used -= 64` | 记账 O(1) |
+| **⑧ DELETE 大量行** | `fseg_free_page_low` | 全空 extent → **`fsp_free_extent` 还表空间**（不回 `FSEG_FREE`） | 呼应"文件只增不减"：空间回到表空间，`.ibd` 不缩 |
+| **⑨ DROP TABLE** | `fseg_free_step` 分批（每 mtr 一个 extent） | 顺 inode 三链表逐个归还 | 分批是为了不让单个 mtr 过大 |
+
+**★ 自举问题：INODE 页自己是谁分配的？**
+
+段的元数据（inode）本身也存在一个页里，而这个页又得先分配出来——典型的**自举（bootstrap）**问题。InnoDB 的解法是让最底层那一环**绕过段机制**：
+
+```cpp
+/* fsp_alloc_seg_inode_page() —— fsp0fsp.cc:2003 */
+block = fsp_alloc_free_page(space, page_size, 0, RW_SX_LATCH, mtr, mtr);
+```
+
+用的是**表空间层**的 `fsp_alloc_free_page`，从 `FSP_FREE_FRAG` 碎片链里**逐页**借一片，而不是走 `fseg_*` ——因为此刻还没有任何段存在。同理，FSP header、XDES 页、ibuf bitmap 页这些"管理页"都直接由 FSP 层从碎片区取，不经过段。
+
+这形成了一个清晰的**层级依赖链**：
+
+```
+fseg（段，管理索引的页）
+  └─ 依赖 inode 页
+       └─ 由 fsp_alloc_free_page 从 FREE_FRAG 逐页借出   ← 绕过段
+```
+
+即：**段机制建立在"碎片页"这一最原始能力之上**。碎片页是整套空间管理的地基——这也解释了为什么 32 个碎片页槽位不是可选优化，而是必需设施。
+
 ### 段内 FREE 链的填充与 reserve factor 计算
 
 ```cpp
@@ -2309,48 +2543,9 @@ first table we create here. */
 
 **系统表空间（space 0）** 的固定页号（`fsp0types.h`）：页 0 = XDES/FSP_HDR、页 1 = ibuf bitmap、页 2 = 第一个 inode 页、页 3 = ibuf header、页 4 = ibuf 树根、页 5 = TRX_SYS、页 6 = 第一个回滚段、页 7 = 字典头。
 
-**独立 undo 表空间**的页 3 是 `FSP_RSEG_ARRAY_PAGE_NO`（`fsp0types.h:185`），页类型 `FIL_PAGE_TYPE_RSEG_ARRAY = 21`。它取代了"系统表空间页 5 的 TRX_SYS 里内嵌 rseg 数组"的旧方案——8.0 undo 表空间可独立创建/截断，rseg 目录必须跟着表空间走。
+**独立 undo 表空间**的页 3 是 `FSP_RSEG_ARRAY_PAGE_NO`，页类型 `FIL_PAGE_TYPE_RSEG_ARRAY`。它取代了"系统表空间页 5 的 TRX_SYS 里内嵌 rseg 数组"的旧方案：8.0 undo 表空间可独立创建/截断，rseg 目录必须跟着表空间走。
 
-完整布局（`trx0rseg.h:233` 起的偏移常量）：
-
-```
- +0   ┌──────────────────────────────┐
-      │ FIL header (38B)             │
-+38   ├──────────────────────────────┤
-      │ fseg header (10B)            │  本页所属段的段头
-+48   ├──────────────────────────────┤ ← RSEG_ARRAY_HEADER = FSEG_PAGE_DATA
-      │ RSEG_ARRAY_VERSION   (4B)    │  = 0x52534547 + 1（"RSEG"+1）
-+52   ├──────────────────────────────┤
-      │ RSEG_ARRAY_SIZE      (4B)    │  当前已跟踪的 rseg 数
-+56   ├──────────────────────────────┤ ← +RSEG_ARRAY_FSEG_HEADER_OFFSET(8)
-      │ fseg header (10B)            │  跟踪 rseg array 页自身的段
-+66   ├──────────────────────────────┤ ← +RSEG_ARRAY_PAGES_OFFSET(18)
-      │ slot[0]  (4B)  rseg 0 页号   │
-      │ slot[1]  (4B)  rseg 1 页号   │
-      │ ...                          │  最多 FSP_MAX_ROLLBACK_SEGMENTS(128)
-      │ slot[127](4B)                │
-      ├──────────────────────────────┤
-      │ 保留区 (200B)                │  RSEG_ARRAY_RESERVED_BYTES，留作将来扩展
-      ├──────────────────────────────┤
-      │ FIL trailer (8B)             │
-      └──────────────────────────────┘
-```
-
-★ **每个 slot 只有 4B，只存 page_no**（不是 space_id + page_no 的 8B）：
-
-```cpp
-constexpr uint32_t RSEG_ARRAY_SLOT_SIZE = 4;    // trx0rseg.h:263
-
-inline page_no_t trx_rsegsf_get_page_no(trx_rsegsf_t *rsegs_header, ulint slot, mtr_t *mtr) {
-  return (mtr_read_ulint(
-      rsegs_header + RSEG_ARRAY_PAGES_OFFSET + slot * RSEG_ARRAY_SLOT_SIZE,   // 4B
-      MLOG_4BYTES, mtr));
-}
-```
-
-**不需要 space_id 的理由**：rseg array 页本身位于某个 undo 表空间内，它记录的 rseg 必然同属该表空间——跟 XDES/inode 链表中"不记 space_id"是同一个道理（同一表空间内无需自报家门）。初始化时 `memset(ptr, 0xff, len)` 把全部 slot 置 `FIL_NULL`（`0xFFFFFFFF`），`trx_rseg_array_create` 再逐个填充。
-
-另一个易混点：**页里有两个 fseg header**（偏移 38 和 56）。前者是"本页属于哪个段"，后者是"跟踪 rseg array 页的段"——`trx0rseg.cc:1144` 通过 `RSEG_ARRAY_HEADER + RSEG_ARRAY_FSEG_HEADER_OFFSET` 访问后者。
+RSEG_ARRAY 的完整页内偏移、slot 语义、两个 fseg header 的区别，以及 rseg 目录的初始化，属于 undo 专用结构，统一见 [`../undo_log.md`](../undo_log.md)「undo tablespace 页面布局」。本篇只保留通用页类型地图，不再复制一份完整布局。
 
 ### 碎片度量：fsp_get_available_space_in_free_extents
 
@@ -2606,6 +2801,15 @@ B+ 树根页（16KB，偏移自页首）
 ---
 
 ## 参考
+
+**学术论文 / 教科书**（理论溯源，源码落点见「理论基础·理论溯源」表）
+- Knuth. *The Art of Computer Programming, Vol.1*, §2.5 **Dynamic Storage Allocation**.（分配问题的经典表述与 50% 规则）
+- Robson. *An Estimate of the Store Size Necessary for Dynamic Storage Allocation*. **JACM 1971**；*Bounds for Some Functions Concerning Dynamic Storage Allocation*. **JACM 1974**.（碎片上界 `M·log₂(n)` ⇒ 限制粒度种类数）
+- Aggarwal & Vitter. *The Input/Output Complexity of Sorting and Related Problems*. **CACM 1988**.（外存 I/O 模型的 `N/M/B`；extent 的意义是放大 `B`）
+- Bonwick. *The Slab Allocator: An Object-Caching Kernel Memory Allocator*. **USENIX Summer 1994**.（按大小分档缓存）
+- Hanson. *Fast Allocation and Deallocation of Memory Based on Object Lifetimes*. **Software: Practice & Experience 1990**；Tofte & Talpin. *Region-Based Memory Management*. **Information and Computation 1997**.（region 模型 ⇒ fseg 的理论原型）
+- Ungar. *Generation Scavenging: A Non-Disruptive High Performance Storage Reclamation Algorithm*. **1984**.（分代假设 ⇒ 叶子段/非叶段分离）
+- Mathur et al. *The New ext4 Filesystem: Current Status and Future Plans*. **Linux Symposium 2007**.（extent tree 相对间接块的元数据优势）
 
 **官方文档**
 - *MySQL 8.0 Reference Manual → InnoDB Tablespace Management（File-Per-Table / General Tablespaces / Undo Tablespaces）*

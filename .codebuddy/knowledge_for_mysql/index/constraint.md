@@ -120,6 +120,199 @@
 - Gray & Reuter，*Transaction Processing*（1993）：约束检查与隔离级别的关系（为什么必须先加锁再判定，否则并发下会漏判）。
 - SQL 标准的 `MATCH SIMPLE` 语义（外键列含 NULL 则不检查）——`row_ins_check_foreign_constraint` 的实现依据。
 
+### ★ 为什么外键强制要求索引：源码依据是"InnoDB 不隐式建索引"
+
+字典结构注释（`storage/innobase/include/dict0mem.h:1717-1726`）——一句话点破：
+
+```cpp
+  dict_index_t *foreign_index;       /*!< foreign index; we require that
+                                     both tables contain explicitly defined
+                                     indexes for the constraint: InnoDB
+                                     does not generate new indexes
+                                     implicitly */
+  dict_index_t *referenced_index;    /*!< referenced index */
+
+  dict_vcol_set *v_cols; /*!< set of virtual columns affected
+                         by foreign key constraint. */
+```
+
+/* 【注】★ 这条注释就是"外键列必须自己建索引"的官方说法：**InnoDB 不为外键隐式建索引**。 */
+
+查找合格索引（`dict0dict.cc:3354-3399`）——先过滤类型，再交给 `dict_foreign_qualify_index`：
+
+```cpp
+/** Tries to find an index whose first fields are the columns in the array,
+ in the same order and is not marked for deletion and is not the same
+ as types_idx.
+ @return matching index, NULL if not found */
+dict_index_t *dict_foreign_find_index(
+    const dict_table_t *table, /*!< in: table */
+    const char **col_names,
+    const char **columns, /*!< in: array of column names */
+    ulint n_cols,         /*!< in: number of columns */
+    const dict_index_t *types_idx,
+    bool check_charsets,
+    ulint check_null)
+{
+  const dict_index_t *index;
+
+  ut_ad(dict_sys_mutex_own());
+
+  index = table->first_index();
+
+  while (index != nullptr) {
+    if (types_idx != index && !(index->type & DICT_FTS) &&
+        !dict_index_is_spatial(index) && !index->to_be_dropped &&
+        (!(index->uncommitted &&
+           ((index->online_status == ONLINE_INDEX_ABORTED_DROPPED) ||
+            (index->online_status == ONLINE_INDEX_ABORTED)))) &&
+        dict_foreign_qualify_index(table, col_names, columns, n_cols, index,
+                                   types_idx, check_charsets, check_null)) {
+      return const_cast<dict_index_t *>(index);
+    }
+
+    index = index->next();
+  }
+
+  return (nullptr);
+}
+```
+
+**五条合格性硬规则**（`dict0dict.cc:4766-4830`）：
+
+```cpp
+  if (dict_index_get_n_fields(index) < n_cols) {
+    return (false);
+  }
+
+  for (ulint i = 0; i < n_cols; i++) {
+    dict_field_t *field;
+    const char *col_name;
+    ulint col_no;
+
+    field = index->get_field(i);
+    col_no = dict_col_get_no(field->col);
+
+    if (field->prefix_len != 0) {
+      /* We do not accept column prefix
+      indexes here */
+      return (false);
+    }
+
+    if (check_null && (field->col->prtype & DATA_NOT_NULL)) {
+      return (false);
+    }
+
+    col_name = col_names ? col_names[col_no]
+                         : (field->col->is_virtual()
+                                ? dict_table_get_v_col_name_mysql(table, col_no)
+                                : table->get_col_name(col_no));
+
+    if (0 != innobase_strcasecmp(columns[i], col_name)) {
+      return (false);
+    }
+
+    if (types_idx &&
+        !cmp_cols_are_equal(index->get_col(i), types_idx->get_col(i),
+                            check_charsets)) {
+      return (false);
+    }
+  }
+
+  return (true);
+}
+```
+
+/* 【注】★ 五条：① 列数够；② **不接受前缀索引**（`prefix_len != 0` 直接否）；
+   ③ `check_null` 且列是 `NOT NULL` → 否（这是 **ON DELETE SET NULL 的校验**）；
+   ④ 列名逐个匹配（大小写不敏感）；⑤ 与父表列**类型必须相等**（`cmp_cols_are_equal`）。 */
+
+找不到就报 `DB_CANNOT_ADD_CONSTRAINT`（`dict0dict.cc:3484-3504`，父表侧）：
+
+```cpp
+    if (index == nullptr && !(ignore_err & DICT_ERR_IGNORE_FK_NOKEY)) {
+      dict_foreign_error_report(ef, for_in_cache,
+                                "there is no index in referenced table"
+                                " which would contain\n"
+                                "the columns as the first columns,"
+                                " or the data types in the\n"
+                                "referenced table do not match"
+                                " the ones in table.");
+      ...
+      return DB_CANNOT_ADD_CONSTRAINT;
+    }
+```
+
+★ 注意子表侧才传 `check_null`（`dict0dict.cc:3517-3548`）——**只有 `ON ... SET NULL` 的外键才要求"列可空"**：
+
+```cpp
+    index = dict_foreign_find_index(
+        for_table, col_names, for_in_cache->foreign_col_names,
+        for_in_cache->n_fields, for_in_cache->referenced_index, check_charsets,
+        for_in_cache->type & (DICT_FOREIGN_ON_DELETE_SET_NULL |
+                              DICT_FOREIGN_ON_UPDATE_SET_NULL));
+```
+
+### ★ 为什么唯一性与 change buffer 互斥：判据只有一处
+
+`storage/innobase/include/ibuf0ibuf.ic:114-130`：
+
+```cpp
+/** A basic partial test if an insert to the insert buffer could be possible and
+ recommended. */
+static inline bool ibuf_should_try(
+    dict_index_t *index,     /*!< in: index where to insert */
+    ulint ignore_sec_unique) /*!< in: if != 0, we should
+                             ignore UNIQUE constraint on
+                             a secondary index when we
+                             decide */
+{
+  return (innodb_change_buffering != IBUF_USE_NONE && ibuf->max_size != 0 &&
+          index->space != dict_sys_t::s_dict_space_id &&
+          !index->is_clustered() && !dict_index_is_spatial(index) &&
+          !dict_index_has_desc(index) &&
+          index->table->quiesce == QUIESCE_NONE &&
+          (ignore_sec_unique || !dict_index_is_unique(index)) &&
+          srv_force_recovery < SRV_FORCE_NO_IBUF_MERGE);
+}
+```
+
+/* 【注】★ 互斥的原因是**逻辑上的**：唯一性检查需要"读一遍索引确认没有重复"，
+   而 change buffer 的全部意义就是**不读页**（推迟到 merge 时才读）。两者不可兼得。
+   代码里对应 `(ignore_sec_unique || !dict_index_is_unique(index))` 这一项。 */
+
+调用点（`btr0cur.cc:1061-1071`）——`ignore_sec_unique` 就是 `btr_op != BTR_INSERT_OP`：
+
+```cpp
+  } else if (latch_mode <= BTR_MODIFY_LEAF) {
+    rw_latch = latch_mode;
+
+    if (btr_op != BTR_NO_OP &&
+        ibuf_should_try(index, btr_op != BTR_INSERT_OP)) {
+      /* Try to buffer the operation if the leaf
+      page is not in the buffer pool. */
+
+      fetch = btr_op == BTR_DELETE_OP ? Page_fetch::IF_IN_POOL_OR_WATCH
+                                      : Page_fetch::IF_IN_POOL;
+    }
+  }
+```
+
+/* 【注】★ 这里有个容易被忽略的点：**删除操作（purge）可以进 change buffer 缓存唯一索引**，
+   因为它不需要做唯一性检查——`ignore_sec_unique = (btr_op != BTR_INSERT_OP)` 对 DELETE 为真。
+   所以"唯一索引不能缓存"只针对 **insert**。 */
+
+进入 ibuf 的断言（`ibuf0ibuf.cc:3297-3300`）——**只有"非聚簇"一条，不再判唯一**：
+
+```cpp
+  ut_ad(dtuple_check_typed(entry));
+  ut_ad(!fsp_is_system_temporary(page_id.space()));
+
+  ut_a(!index->is_clustered());
+```
+
+/* 【注】★ 说明唯一性的判据**只在 `ibuf_should_try()` 一处**，`ibuf_insert()` 本身不再重复检查。 */
+
 ### 算法与数据结构
 
 - 唯一性检查 = B-tree 定位（O(log n)）+ 沿叶子链扫描同键记录（O(k)，k = 同键记录数，受 MVCC 版本数影响）；
@@ -348,6 +541,252 @@ case DB_DUPLICATE_KEY:
 在线表重建（rebuild）时走另一条路：`row_ins_duplicate_error_in_clust_online` + `row_ins_duplicate_online`，比较 `n_uniq + 2` 个字段（多比 `DB_TRX_ID`、`DB_ROLL_PTR`）来区分"完全相同的记录"（`DB_SUCCESS_LOCKED_REC`，跳过插入）与"主键冲突"（`DB_DUPLICATE_KEY`）。
 
 ---
+
+### ★ 唯一性判定"先加锁"：LOCK_S 还是 LOCK_X
+
+`row_ins_scan_sec_index_for_duplicate()`（`row0ins.cc:1951-2011`）——这是"什么时候加什么锁"的全部逻辑：
+
+```cpp
+    if (flags & BTR_NO_LOCKING_FLAG) {
+      /* Set no locks when applying log
+      in online table rebuild. */
+    } else if (allow_duplicates) {
+      ...
+      /* If the SQL-query will update or replace duplicate key we will take
+      X-lock for duplicates ( REPLACE, LOAD DATAFILE REPLACE, INSERT ON
+      DUPLICATE KEY UPDATE). */
+      err = row_ins_set_rec_lock(LOCK_X, lock_type, block, rec, index, offsets,
+                                 thr);
+    } else {
+      if (skip_gap_locks) {
+        /* Skip GAP lock on supremum */
+        if (is_supremum) {
+          continue;
+        }
+        /* Skip gap lock on next record. */
+        if (is_next) {
+          goto end_scan;
+        }
+        lock_type = LOCK_REC_NOT_GAP;
+      } else if (is_supremum) {
+        /* We use next key lock to possibly combine the locks in bitmap.
+        Equivalent to LOCK_GAP. */
+        lock_type = LOCK_ORDINARY;
+      } else if (is_next) {
+        /* Only gap lock is required on next record. */
+        lock_type = LOCK_GAP;
+      } else {
+        /* Next key lock for all equal keys. */
+        lock_type = LOCK_ORDINARY;
+      }
+      /* We only need to lock locations where duplicates could occur, which
+      means rows which are equal, gaps between them, and gaps on both
+      sides of them. We don't need to lock the first unequal record after the
+      gap, just the gap before it.
+      Note: This function will not be even called, and thus will not lock
+      anything at all in case there wasn't any matching record, which is fine,
+      because the B-tree page latch will be released only after inserting the
+      implicitly locked record, so no protection is needed.*/
+      err = row_ins_set_rec_lock(LOCK_S, lock_type, block, rec, index, offsets,
+                                 thr);
+    }
+```
+
+/* 【注】★ 四条分支的判据依次是：**是否禁锁 → 是否 `allow_duplicates`（REPLACE / ON DUPLICATE KEY）→ 是否 skip_gap_locks（RC 隔离）→ 记录位置（supremum / next / equal）**。
+   ① `allow_duplicates` 加 **`LOCK_X`**（因为接下来要改这条记录）；
+   ② 否则一律 **`LOCK_S`**，但 type 随位置变：相等记录 `LOCK_ORDINARY`（next-key）、
+      下一条 `LOCK_GAP`、supremum 也 `LOCK_ORDINARY`（等价 gap）；
+   ③ RC 下 `skip_gap_locks` 直接 `LOCK_REC_NOT_GAP`，且跳过 supremum 与 next。
+   ★ 那条长注释解释了"为什么只锁这些位置"——**没匹配到记录时根本不会调这个函数**，
+   因为插入是隐式锁的，B-tree 页 latch 要到插入完才释放。 */
+
+★ **不存在** `row_ins_set_exclusive_rec_lock` / `row_ins_set_shared_rec_lock`。真名是
+`row_ins_set_rec_lock(mode, type, ...)`（`row0ins.cc:1324-1353`）：
+
+```cpp
+static dberr_t row_ins_set_rec_lock(lock_mode mode, ulint type,
+                                    const buf_block_t *block, const rec_t *rec,
+                                    dict_index_t *index, ulint *offsets,
+                                    que_thr_t *thr) {
+  dberr_t err;
+
+  ut_ad(rec_offs_validate(rec, index, offsets));
+
+  if (index->is_clustered()) {
+    err = lock_clust_rec_read_check_and_lock(
+        lock_duration_t::AT_LEAST_STATEMENT, block, rec, index, offsets,
+        SELECT_ORDINARY, mode, type, thr);
+  } else {
+    err = lock_sec_rec_read_check_and_lock(lock_duration_t::AT_LEAST_STATEMENT,
+                                           block, rec, index, offsets,
+                                           SELECT_ORDINARY, mode, type, thr);
+  }
+
+  return (err);
+}
+```
+
+### 二级索引重复检测：扫描 + 报告
+
+`row_ins_scan_sec_index_for_duplicate()` 的开头与结尾（`row0ins.cc:1876-2054`，节选）：
+
+```cpp
+  n_unique = dict_index_get_n_unique(index);
+
+  /* If the secondary index is unique, but one of the fields in the
+  n_unique first fields is NULL, a unique key violation cannot occur,
+  since we define NULL != NULL in this case */
+
+  if (!index->nulls_equal) {
+    for (ulint i = 0; i < n_unique; i++) {
+      if (UNIV_SQL_NULL == dfield_get_len(dtuple_get_nth_field(entry, i))) {
+        return DB_SUCCESS;
+      }
+    }
+  }
+  ...
+  pcur.open(index, 0, entry, PAGE_CUR_GE,
+            s_latch ? BTR_SEARCH_LEAF | BTR_ALREADY_S_LATCHED : BTR_SEARCH_LEAF,
+            mtr, UT_LOCATION_HERE);
+  allow_duplicates = row_allow_duplicates(thr);
+  ...
+    if (!is_next && !index->allow_duplicates) {
+      if (row_ins_dupl_error_with_rec(rec, entry, index, offsets)) {
+        err = DB_DUPLICATE_KEY;
+
+        thr_get_trx(thr)->error_index = index;
+
+        /* If the duplicate is on hidden FTS_DOC_ID,
+        state so in the error log */
+        if (index == index->table->fts_doc_id_index &&
+            DICT_TF2_FLAG_IS_SET(index->table, DICT_TF2_FTS_HAS_DOC_ID)) {
+          ib::error(ER_IB_MSG_958) << "Duplicate FTS_DOC_ID"
+                                      " value on table "
+                                   << index->table->name;
+        }
+
+        goto end_scan;
+      }
+    } else {
+      ut_a(is_next || index->allow_duplicates);
+      goto end_scan;
+    }
+  } while (pcur.move_to_next(mtr));
+```
+
+/* 【注】★ 两个细节：① **NULL 短路**——唯一索引的前 `n_unique` 字段只要有一个是 SQL NULL
+   就直接返回成功（前提 `!index->nulls_equal`，即 `innodb_stats_method != nulls_equal`）；
+   ② 重复信息的上报是 **`thr_get_trx(thr)->error_index = index`**，SQL 层再用
+   `trx_get_error_index()` 取回——**不是** `thd_get_ha_data`。 */
+
+触发点（`row0ins.cc:2929-2945`）——只有 `low_match/up_match >= n_unique` 才扫：
+
+```cpp
+  n_unique = dict_index_get_n_unique(index);
+
+  if (dict_index_is_unique(index) &&
+      (cursor.low_match >= n_unique || cursor.up_match >= n_unique)) {
+    mtr_commit(&mtr);
+
+    DEBUG_SYNC_C("row_ins_sec_index_unique");
+    ...
+    err = row_ins_scan_sec_index_for_duplicate(flags, index, entry, thr, check,
+                                               &mtr, offsets_heap);
+```
+
+### 聚簇索引重复检测：只取两条候选，不扫
+
+`row_ins_duplicate_error_in_clust()`（`row0ins.cc:2131-2257`，节选）：
+
+```cpp
+  n_unique = dict_index_get_n_unique(cursor->index);
+
+  if (cursor->low_match >= n_unique) {
+    rec = btr_cur_get_rec(cursor);
+
+    if (!page_rec_is_infimum(rec)) {
+      offsets = rec_get_offsets(rec, cursor->index, offsets, ULINT_UNDEFINED,
+                                UT_LOCATION_HERE, &heap);
+
+      /* We set a lock on the possible duplicate: this
+      is needed in logical logging of MySQL to make
+      sure that in roll-forward we get the same duplicate
+      errors as in original execution */
+
+      if (flags & BTR_NO_LOCKING_FLAG) {
+        /* Do nothing if no-locking is set */
+        err = DB_SUCCESS;
+      } else {
+        /* If the SQL-query will update or replace
+        duplicate key we will take X-lock for
+        duplicates ( REPLACE, LOAD DATAFILE REPLACE,
+        INSERT ON DUPLICATE KEY UPDATE). */
+
+        err = row_ins_set_rec_lock(row_allow_duplicates(thr) ? LOCK_X : LOCK_S,
+                                   LOCK_REC_NOT_GAP, btr_cur_get_block(cursor),
+                                   rec, cursor->index, offsets, thr);
+      }
+      ...
+      if (row_ins_dupl_error_with_rec(rec, entry, cursor->index, offsets)) {
+      duplicate:
+        trx->error_index = cursor->index;
+        err = DB_DUPLICATE_KEY;
+        goto func_exit;
+      }
+    }
+  }
+
+  if (cursor->up_match >= n_unique) {
+    rec = page_rec_get_next(btr_cur_get_rec(cursor));
+    ...
+```
+
+/* 【注】★ 与二级索引检测的**四点区别**：
+   ① 只用 `cursor->low_match / up_match`（`PAGE_CUR_LE` 的副产品）取**两条**候选记录，
+      **不做**沿叶子链扫描；② 锁类型**恒为 `LOCK_REC_NOT_GAP`**（无 gap/next-key 分支）；
+   ③ **没有 NULL 短路**（主键列强制 `DATA_NOT_NULL`）；
+   ④ 那条注释给出了加锁的**历史理由**：*logical logging 下 roll-forward 要得到与原始执行
+      相同的重复错误*。 */
+
+### 唯一性检查的开关：`trx->check_unique_secondary`
+
+读标志处（`row0ins.cc:2864-2870`）：
+
+```cpp
+  /* Note that we use PAGE_CUR_LE as the search mode, because then
+  the function will return in both low_match and up_match of the
+  cursor sensible values */
+
+  if (!thr_get_trx(thr)->check_unique_secondary) {
+    search_mode |= BTR_IGNORE_SEC_UNIQUE;
+  }
+```
+
+定义与默认（`trx0trx.h:897-901`、`trx0trx.cc:175`）：
+
+```cpp
+  bool check_unique_secondary;
+  /*!< normally true, but if the user
+  wants to speed up inserts by
+  suppressing unique key checks
+```
+
+```cpp
+  trx->check_unique_secondary = true;
+```
+
+SQL 层绑定（`ha_innodb.cc:2764-2777`）：
+
+```cpp
+  trx->check_foreigns = !thd_test_options(thd, OPTION_NO_FOREIGN_KEY_CHECKS);
+
+  trx->check_unique_secondary =
+      !thd_test_options(thd, OPTION_RELAXED_UNIQUE_CHECKS);
+```
+
+/* 【注】★ 这就是 `unique_checks=OFF` 的真正落点：置 `trx->check_unique_secondary=false`
+   ⇒ 搜索带 `BTR_IGNORE_SEC_UNIQUE` ⇒ **不做唯一性扫描**。
+   注意它同时也让二级索引插入**可以进 change buffer**（两者联动）。 */
 
 ### 外键：依赖索引的约束
 
@@ -617,6 +1056,253 @@ if (err == DB_SUCCESS) {
 > 两者都是 `REVERSE(...)` 定义的位变量（`sql/sys_vars.cc:5598/5604`），并通过 `OPTIONS_WRITTEN_TO_BIN_LOG` 记录到 binlog，从库回放时按位恢复（`sql/log_event.cc:9677-9686`）。`LOAD DATA` **不会**自动关闭 `unique_checks`。
 
 ---
+
+### 注册原文
+
+`foreign_key_checks`（`sql/sys_vars.cc:5598-5602`）与 `unique_checks`（`:5604-5608`）——
+两者都是 **`Sys_var_bit`**，通过 `REVERSE()` 作用在 `option_bits` 上：
+
+```cpp
+static Sys_var_bit Sys_foreign_key_checks(
+    "foreign_key_checks", "foreign_key_checks",
+    HINT_UPDATEABLE SESSION_VAR(option_bits), NO_CMD_LINE,
+    REVERSE(OPTION_NO_FOREIGN_KEY_CHECKS), DEFAULT(true), NO_MUTEX_GUARD,
+    IN_BINLOG);
+```
+
+```cpp
+static Sys_var_bit Sys_unique_checks("unique_checks", "unique_checks",
+                                     HINT_UPDATEABLE SESSION_VAR(option_bits),
+                                     NO_CMD_LINE,
+                                     REVERSE(OPTION_RELAXED_UNIQUE_CHECKS),
+                                     DEFAULT(true), NO_MUTEX_GUARD, IN_BINLOG);
+```
+
+/* 【注】★ 五个 flag 各有用意：`HINT_UPDATEABLE` 可被优化器 hint 改写、
+   `REVERSE(...)` 表示"变量为 true ⇒ 对应 option bit 为 **0**"（负逻辑）、
+   `DEFAULT(true)`、`NO_MUTEX_GUARD`（用 THD 自身的锁即可）、
+   **`IN_BINLOG`**（会写进 binlog，所以从库会跟着关掉检查——这是复制安全的需要）。 */
+
+`sql_require_primary_key`（`sql/sys_vars.cc:7295-7305`）与配套的 GIPK 变量（`:7307-7322`）：
+
+```cpp
+static Sys_var_bool Sys_sql_require_primary_key{
+    "sql_require_primary_key",
+    "When set, tables must be created with a primary key, and an existing "
+    "primary key cannot be removed with 'ALTER TABLE'. Attempts to do so "
+    "will result in an error.",
+    HINT_UPDATEABLE SESSION_VAR(sql_require_primary_key),
+    CMD_LINE(OPT_ARG),
+    DEFAULT(false),
+    NO_MUTEX_GUARD,
+    IN_BINLOG,
+    ON_CHECK(check_session_admin)};
+```
+
+```cpp
+static Sys_var_bool Sys_sql_generate_invisible_primary_key(
+    "sql_generate_invisible_primary_key",
+    "When set, if a table is created without a primary key then server "
+    "generates invisible auto-increment column as a primary key for the table.",
+    SESSION_VAR(sql_generate_invisible_primary_key), CMD_LINE(OPT_ARG),
+    DEFAULT(false), NO_MUTEX_GUARD, NOT_IN_BINLOG,
+    ON_CHECK(check_session_admin), ON_UPDATE(nullptr));
+
+static Sys_var_bool Sys_show_gipk_in_create_table_and_information_schema(
+    "show_gipk_in_create_table_and_information_schema",
+    "When set, if a primary key is generated for a table then SHOW commands "
+    "and INFORMATION_SCHEMA tables shows generated invisible primary key "
+    "definition.",
+    SESSION_VAR(show_gipk_in_create_table_and_information_schema),
+    CMD_LINE(OPT_ARG), DEFAULT(true), NO_MUTEX_GUARD, NOT_IN_BINLOG,
+    ON_CHECK(nullptr), ON_UPDATE(nullptr));
+```
+
+/* 【注】★ 两个变量是**同一约束（必须有主键）的两种策略**：
+   `sql_require_primary_key=ON` → **报错**；`sql_generate_invisible_primary_key=ON` → **自动补一个**。
+   且 GIPK 是 `NOT_IN_BINLOG`——这在复制下会有主从差异的风险。 */
+
+`innodb_strict_mode`（注册名是插件内的 `strict_mode`，`ha_innodb.cc:1084-1086`）：
+
+```cpp
+static MYSQL_THDVAR_BOOL(strict_mode, PLUGIN_VAR_OPCMDARG,
+                         "Use strict mode when evaluating create options.",
+                         innodb_check_session_admin, nullptr, true);
+```
+
+/* 【注】★ 它**只影响 create options 校验**（`ha_innodb.cc:12717`），
+   与 NOT NULL / 唯一性**无关**——名字容易误导。 */
+
+`sql_mode`（严格模式位的载体，`sql/sys_vars.cc:5028-5038`）：
+
+```cpp
+    "sql_mode",
+    "Syntax: sql-mode=mode[,mode[,mode...]]. See the manual for the "
+    "complete list of valid sql modes",
+    HINT_UPDATEABLE SESSION_VAR(sql_mode), CMD_LINE(REQUIRED_ARG),
+    sql_mode_names,
+    DEFAULT(MODE_NO_ENGINE_SUBSTITUTION | MODE_ONLY_FULL_GROUP_BY |
+            MODE_STRICT_TRANS_TABLES | MODE_NO_ZERO_IN_DATE |
+            MODE_NO_ZERO_DATE | MODE_ERROR_FOR_DIVISION_BY_ZERO),
+    NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_sql_mode),
+    ON_UPDATE(fix_sql_mode));
+```
+
+/* 【注】★ DEFAULT **已含 `MODE_STRICT_TRANS_TABLES`**——8.0 默认就是严格模式，
+   这正是 `THD::is_strict_mode()` 默认返回 true 的原因。 */
+
+★ **实测不存在的两个变量**：`innodb_foreign_key_max_cache_size` 与
+`check_constraint_checks` **在 8.0.39 均 0 命中**。CHECK 约束的开关粒度是
+**每个约束自己的 `is_enforced`**，通过 `ALTER TABLE ... ALTER CHECK CONSTRAINT ... ENFORCED/NOT ENFORCED` 控制。
+
+### CHECK 约束：纯 SQL 层表达式求值，与索引无关
+
+★ `sql/table_check_constraint.cc` **不存在**——真实文件是 `sql/sql_check_constraint.cc/.h`；
+DML 期求值入口是 `invoke_table_check_constraints()`（`sql/sql_base.cc:9642-9692`）：
+
+```cpp
+bool invoke_table_check_constraints(THD *thd, const TABLE *table) {
+  if (table->table_check_constraint_list != nullptr) {
+    for (auto &table_cc : *table->table_check_constraint_list) {
+      if (table_cc.is_enforced()) {
+        /*
+          Invoke check constraints only if column(s) used by check constraint is
+          updated.
+        */
+        if ((thd->lex->sql_command == SQLCOM_UPDATE ||
+             thd->lex->sql_command == SQLCOM_UPDATE_MULTI) &&
+            !bitmap_is_overlapping(
+                &table_cc.value_generator()->base_columns_map,
+                table->write_set)) {
+          DEBUG_SYNC(thd, "skip_check_constraints_on_unaffected_columns");
+          continue;
+        }
+
+        // Validate check constraint.
+        Item *check_const_expr_item = table_cc.value_generator()->expr_item;
+        check_const_expr_item->m_in_check_constraint_exec_ctx = true;
+        bool is_constraint_violated = (!check_const_expr_item->val_bool() &&
+                                       !check_const_expr_item->null_value);
+        check_const_expr_item->m_in_check_constraint_exec_ctx = false;
+        ...
+        if (is_constraint_violated || thd->is_error()) {
+          if (thd->is_error()) thd->clear_error();
+          my_error(ER_CHECK_CONSTRAINT_VIOLATED, MYF(0), table_cc.name().str);
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+```
+
+/* 【注】① **完全不碰索引**——就是把 `Item` 表达式求值一遍；
+   ② 有个优化：UPDATE 时若**被改的列与该约束无关**（`bitmap_is_overlapping` 为空）就跳过；
+   ③ **NULL 不算违反**：`!val_bool() && !null_value` 才判定违反，
+      即表达式求值为 NULL 时**放行**（与 SQL 三值逻辑一致）。 */
+
+### NOT NULL：`Field::check_constraints`
+
+`sql/field.cc:1708-1752`——`ER_BAD_NULL_ERROR` 的抛出点：
+
+```cpp
+type_conversion_status Field::check_constraints(int mysql_errno) {
+  /*
+    Ensure that Field::check_constraints() is called only when temporary
+    nullability is disabled.
+  */
+
+  assert(!is_tmp_nullable());
+
+  if (is_nullable()) return TYPE_OK;  // If the field is nullable, we're Ok.
+
+  if (!m_is_tmp_null) return TYPE_OK;  // If the field was not NULL, we're Ok.
+
+  // The field has been set to NULL.
+
+  /*
+    If the field is of AUTO_INCREMENT, and the next number
+    has been assigned to it, we're Ok.
+  */
+
+  if (this == table->next_number_field) return TYPE_OK;
+
+  switch (m_check_for_truncated_fields_saved) {
+    case CHECK_FIELD_WARN:
+      set_warning(Sql_condition::SL_WARNING, mysql_errno, 1);
+      [[fallthrough]];
+    case CHECK_FIELD_IGNORE:
+      return TYPE_OK;
+    case CHECK_FIELD_ERROR_FOR_NULL:
+      my_error(ER_BAD_NULL_ERROR, MYF(0), field_name);
+      return TYPE_ERR_NULL_CONSTRAINT_VIOLATION;
+  }
+  ...
+}
+```
+
+严格模式位（`sql/sql_class.h:3074-3077`）：
+
+```cpp
+  inline bool is_strict_mode() const {
+    return (variables.sql_mode &
+            (MODE_STRICT_TRANS_TABLES | MODE_STRICT_ALL_TABLES));
+  }
+```
+
+/* 【注】★ 三档行为由 `m_check_for_truncated_fields_saved` 决定：
+   `CHECK_FIELD_IGNORE`（静默）、`CHECK_FIELD_WARN`（警告）、
+   `CHECK_FIELD_ERROR_FOR_NULL`（报错）。**严格模式就是把它设成 ERROR 档**。
+   ★ 另有一处豁免：**AUTO_INCREMENT 列**即使"被设为 NULL"也放行
+   （`this == table->next_number_field`）——这正是"插入 NULL 让自增列自己取值"能工作的原因。 */
+
+### GIPK：自动补的隐藏主键
+
+`sql/sql_gipk.cc:35-78`：
+
+```cpp
+/* Generated invisible primary key column name. */
+const char *gipk_column_name = "my_row_id";
+
+bool is_generated_invisible_primary_key_column_name(const char *column_name) {
+  return (my_strcasecmp(system_charset_info, column_name, gipk_column_name) ==
+          0);
+}
+...
+static bool is_generating_invisible_pk_supported_for_se(
+    handlerton *se_handlerton) {
+  // Invisible PK generation is supported for only InnoDB tables for now.
+  return (ha_check_storage_engine_flag(se_handlerton,
+                                       HTON_SUPPORTS_GENERATED_INVISIBLE_PK));
+}
+
+bool is_generate_invisible_primary_key_mode_active(THD *thd) {
+  return (thd->variables.sql_generate_invisible_primary_key &&
+          !thd->is_dd_system_thread() && !thd->is_initialize_system_thread());
+}
+
+bool is_candidate_table_for_invisible_primary_key_generation(
+    const HA_CREATE_INFO *create_info, Alter_info *alter_info) {
+  // Check PK generation is supported for the table's storage engine.
+  if (!is_generating_invisible_pk_supported_for_se(create_info->db_type))
+    return false;
+
+  // Check if primary key is specified for the table.
+  const Mem_root_array<Key_spec *> &kl = alter_info->key_list;
+  if (std::any_of(kl.begin(), kl.end(), [](const Key_spec *ks) {
+        return (ks->type == KEYTYPE_PRIMARY);
+      }))
+    return false;
+
+  return true;
+}
+```
+
+/* 【注】① 列名固定叫 **`my_row_id`**；② 只对 **InnoDB** 生效（靠 hton flag
+   `HTON_SUPPORTS_GENERATED_INVISIBLE_PK` 判定）；③ **DD 内部线程与初始化线程不启用**
+   （避免给系统表乱加列）；④ 判据就是"引擎支持 且 没指定 PRIMARY KEY"。 */
 
 ## Misc
 

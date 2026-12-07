@@ -978,7 +978,7 @@ class Plugin_connection_handler : public Connection_handler {
 
 > 官方："If the server loads the thread pool plugin successfully, it sets the `thread_handling` system variable to **`loaded-dynamically`**."
 >
-> （对比：TXSQL 实现了动态切换 `thread_handling_switch_mode`，代价是初始化阶段就把所有连接管理方法一并初始化。见对比篇。）
+> （对比：某商业分支实现了动态切换 `thread_handling_switch_mode`，代价是初始化阶段就把所有连接管理方法一并初始化。见对比篇。）
 
 #### 1.4 动态权限：插件如何消费组件服务
 
@@ -1382,7 +1382,7 @@ static tp_group_t *assign_connection_to_thread_group() {
 
 注释明确这是"**初步分配**"：权限要建完 THD 才知道，若发现是 `TP_CONNECTION_ADMIN` 或 admin interface，会在 `create_thd_and_authenticate_conn` 里**重分配到 admin 线程组**。
 
-> 官方："As connections are established, the thread pool assigns them to thread groups **in round-robin fashion**."（三家都不考虑负载，是 TXSQL 做负载均衡优化的动因）
+> 官方："As connections are established, the thread pool assigns them to thread groups **in round-robin fashion**."（三家都不考虑负载，是某商业分支做负载均衡优化的动因）
 
 #### 3.2 建 THD 与认证：PSI 双插桩（）
 

@@ -23,9 +23,8 @@
     - [崩溃恢复（redo 侧的衔接）](#崩溃恢复redo-侧的衔接)
     - [文件管理与 resize（水位线与容量体系）](#文件管理与-resize水位线与容量体系)
     - [文件级 redo 与 DDL（DROP/TRUNCATE）](#文件级-redo-与-ddldroptruncate)
-- [相关的系统变量/状态变量](#相关的系统变量/状态变量)
-- [Misc](#Misc)
-- [关键源码位置速查](#关键源码位置速查)
+- [相关的系统变量/状态变量](#相关的系统变量状态变量)
+- [Misc](#misc)
 - [参考](#参考)
 
 ---
@@ -242,6 +241,74 @@ buffer 与文件共用同一格式（`OS_FILE_LOG_BLOCK_SIZE=512`，os0file.h:19
 | 8 | `epoch_no` | 纪元号 = start_lsn/512/`LOG_BLOCK_MAX_NO`，与 hdr_no 组合得绝对块号（:282-294）。5.6 叫 checkpoint_no，**不是时间戳** |
 
 块尾 4B：`log_block_store_checksum`（log0files_io.h:590），crc32，恢复时校验块完整性。
+
+### 三个序列化结构体：内存表示 ↔ 磁盘布局
+
+> 上面两张表（文件头 4 block、12B 块头）讲的是**磁盘字节布局**；本节补**C++ 内存表示**和两者的映射——这是物理格式的另一半。三者一一对应：`结构体（内存）` ← serialize/deserialize → `字节数组（磁盘）`。
+
+**`Log_file_header`**（文件首块 512B 的内容）：
+
+```cpp
+struct Log_file_header {
+  uint32_t m_format;          // 格式版本（Log_format）
+  lsn_t m_start_lsn;          // 首块 LSN（%512 == 0）
+  std::string m_creator_name; // ★ 内存是变长 string，磁盘是 32B 定长
+  Log_flags m_log_flags;      // ★ 位域包装（LOG_HEADER_FLAG_*）
+  Log_uuid m_log_uuid;        // ★ 是 uint32_t，不是 16 字节 UUID！
+};
+```
+
+序列化函数把"内存表示"压成"磁盘布局"，三处细节值得注意：
+
+```cpp
+void log_file_header_serialize(const Log_file_header &header, byte *buf) {
+  log_file_header_validate(header);
+  std::memset(buf, 0x00, OS_FILE_LOG_BLOCK_SIZE);   // ① ★ 先整块清零
+  mach_write_to_4(buf + LOG_HEADER_FORMAT, header.m_format);
+  mach_write_to_8(buf + LOG_HEADER_START_LSN, header.m_start_lsn);
+  strncpy(reinterpret_cast<char *>(buf) + LOG_HEADER_CREATOR,
+          header.m_creator_name.c_str(), LOG_HEADER_CREATOR_MAX_LENGTH);  // ② ★ 变长→定长截断
+  mach_write_to_4(buf + LOG_HEADER_FLAGS, header.m_log_flags);
+  mach_write_to_4(buf + LOG_HEADER_LOG_UUID, header.m_log_uuid);
+  log_block_set_checksum(buf, log_block_calc_checksum_crc32(buf));        // ③
+}
+```
+
+1. ★ **`memset` 整块 512 字节清零**：padding 区必须是确定值，否则同一份 header 每次序列化出的 crc32 都不同——checksum 会失去"可比对"的意义
+2. ★ **`strncpy` 把 `std::string` 截断到 32 字节**：creator 名字（如 `"MySQL 8.0.39"`）超长会被截。反向 `deserialize` 的注释明确写了不能假设有 null 终止符（"Do not assume there is any null terminator ... it would then read outside bytes dedicated for the creator name"）——所以读回时不能直接当 C 字符串用
+3. ★ **`m_log_uuid` 是 `uint32_t`**：文件头只存 UUID 的 4 字节，不是完整的 16 字节 SID——这是读文件头时最容易误判的一处（看到 "log_uuid" 就以为是 UUID 全量）
+
+**`Log_checkpoint_header`**（block 1 / block 3）——只有一个字段，是"极简结构体"的代表：
+
+```cpp
+struct Log_checkpoint_header {
+  lsn_t m_checkpoint_lsn;   // oldest_lsn_lwm at checkpoint moment
+};
+```
+
+它的 `serialize` 同样先 memset 再写 lsn 再补 checksum——因为 512 字节的槽位里只有 8 字节有效数据，其余全是需要确定的 padding。
+
+**`Log_data_block_header`**（每个 512B 块的 12B 头）——三个结构体里唯一"有逻辑"的：
+
+```cpp
+struct Log_data_block_header {
+  uint32_t m_epoch_no;    // 与 hdr_no 共同唯一标识块（LOG_BLOCK_EPOCH_NO）
+  uint32_t m_hdr_no;      // 块号，每块 +1（回绕）
+  uint16_t m_data_len;    // 块内有效数据长度（从块首算）
+  uint16_t m_first_rec_group;  // 本块内第一个 mtr 的起始偏移，0 表示"本块无组起点"
+};
+```
+
+★ `m_first_rec_group` 是**物理格式服务于逻辑原子性的唯一钩子**：它把"mtr 组边界"编码进块头，使恢复时即使从块中间开始读，也能找到下一个完整组的起点（见「mtr 的原子性」）。这也是为什么块头 12 字节里要为它留 2 字节——不是存储优化，是恢复正确性的必需字段。
+
+映射关系总结：
+
+| 内存结构体 | 磁盘位置 | 大小 | 关键映射陷阱 |
+|---|---|---|---|
+| `Log_file_header` | 文件首块 | 512B（有效 56B） | `std::string`→32B 截断；`Log_uuid` 只有 4 字节 |
+| `Log_checkpoint_header` | block 1 / block 3 | 512B（有效 8B） | 其余全是确定性 padding |
+| `Log_data_block_header` | 每块前 12B | 12B | `m_first_rec_group` 是组边界编码 |
+| `Log_encryption_header` | 加密文件首 512B | 512B（TLV） | 加密文件 magic 换成 `ENCRYPTION_MAGIC` |
 
 ### buffer 与文件中 block 的关系
 
@@ -3282,6 +3349,159 @@ checkpoint_age = current_lsn − last_checkpoint_lsn ≤ soft_logical_capacity  
 ---
 
 ### 文件管理与 resize（水位线与容量体系）
+
+### 文件的产生、消费与回收（32 段循环的落地）
+
+> 「文件集合：32 段循环」讲了**形态**（`m_files` 有序 + unused `_tmp` 池 + 固定总容量），本节讲**它怎么转**——四个核心函数：`log_files_produce_file`（产生新文件）、`log_files_process_consumed_files`（批量消费）、`log_files_recycle_file`（改名复用）、`log_files_remove_consumed_file`（真删）。这是 8.0.30 无锁化重构里最容易被忽略、但决定"redo 空间能否真正循环起来"的一层。
+
+**产生：`log_files_produce_file`**（文件写满后开下一个）
+
+```cpp
+dberr_t log_files_produce_file(log_t &log) {
+  const lsn_t start_lsn = log.m_current_file.m_end_lsn;   // ① 新文件起点 = 旧文件终点
+  ut_a(start_lsn >= LOG_START_LSN);
+  ut_a(start_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
+  ut_a(start_lsn == log_files_newest_needed_lsn(log));     // ② 必须等于 write_lsn
+
+  Log_file_id file_id = log.m_current_file.next_id();      // ③ 文件号 = 当前号 +1
+  ut_a(log.m_files.file(file_id) == log.m_files.end());    //    不能已存在
+
+  if (log_files_next_file_size(log) == 0) return DB_OUT_OF_DISK_SPACE;  // ④ 磁盘满
+  ut_a(start_lsn >= log.last_checkpoint_lsn.load());
+
+  log_files_create_file(log, file_id, start_lsn, 0, false);  // ⑤ 创建（写文件头）
+
+  /* Because newer file is created, we can mark the previously newest file
+  as full. That is useful, because if during recovery InnoDB couldn't find
+  next redo log file, it could then determine the reason for that:
+  - if server was crashed just before log_files_produce_file was called
+    (but after the last log block to file was written),
+  - or if the newest redo log file was simply lost (e.g. FS corruption). */
+  log_files_mark_current_file_as_full(log);                  // ⑥ ★ 见下方说明
+
+  log_flusher_mutex_enter(log);
+  log_files_update_current_file_low(log);                    // ⑦ 切换 current_file
+  log_flusher_mutex_exit(log);
+
+  ut_a(log.m_current_file.m_id == file_id);
+  log_files_validate_not_consumed(log);
+  os_event_set(log.m_files_governor_event);                  // ⑧ 唤醒 governor
+  return DB_SUCCESS;
+}
+```
+
+★ **⑥ `mark_current_file_as_full` 的动机在注释里讲得很直白**：把"旧的最新文件"标记为 full，是为了让崩溃恢复能区分两种情形——"崩溃发生在 produce 之前（正常：最新文件没写满）"还是"最新 redo 文件丢失（文件系统损坏）"。这个标志是恢复期"文件链断裂归因"的依据，不是写路径的功能需求。
+
+**消费：先收集再处理**（不能在迭代中 erase）
+
+```cpp
+static void log_files_process_consumed_files(log_t &log) {
+  /* NOTE: This list has to be built, because log_files_process_consumed_file()
+  removes file from the log.m_files, so InnoDB cannot call it when iterating
+  the log.m_files. */
+  ut::vector<Log_file_id> to_process;
+  log_files_for_each(log.m_files, [&](const Log_file &file) {
+    if (file.m_consumed) to_process.push_back(file.m_id);   // ① 先快照 id
+  });
+
+  bool any_processed = false;
+  for (Log_file_id file_id : to_process) {
+    if (!log_files_process_consumed_file(log, file_id)) break;
+    any_processed = true;
+  }
+  if (any_processed) log_files_update_capacity_limits(log);  // ② 重算容量水位
+}
+```
+
+★ ① 这个"先收集 id 再遍历"的写法是**容器内删除**的通用防御：处理过程会 `erase` 文件，直接迭代会失效。注释原文就是理由。
+
+**回收 vs 删除：一个二分叉**
+
+```cpp
+static bool log_files_process_consumed_file(log_t &log, Log_file_id file_id) {
+  const auto file = log.m_files.file(file_id);
+  ut_a(file->m_consumed);
+  log_files_validate_current_file(log);
+
+  const os_offset_t unused_file_size = log.m_capacity.next_file_size();
+
+  if (log_files::might_recycle_file(log, file->m_size_in_bytes,
+                                    unused_file_size)) {
+    return log_files_recycle_file(log, file_id, unused_file_size);   // ① 改名复用
+  } else {
+    return log_files_remove_consumed_file(log, file_id);             // ② 真删
+  }
+}
+```
+
+★ 分叉判据 `might_recycle_file`：**如果这个文件的大小等于"下一个文件应有的大小"，就改名复用；否则直接删**。原因是 redo 文件大小可能变化（resize 场景），尺寸不匹配的文件没法直接拿来用。
+
+**改名复用：`log_files_recycle_file`（32 段循环的核心）**
+
+```cpp
+static bool log_files_recycle_file(log_t &log, Log_file_id file_id,
+                                   os_offset_t unused_file_size) {
+  /* For example: #ib_redo10 -> #ib_redo10_tmp */
+  dberr_t err = log_mark_file_as_unused(log.m_files_ctx, file_id);
+  if (err != DB_SUCCESS) return false;
+
+  const auto next_unused_id = log_files_next_unused_id(log);
+
+  /* For example: #ib_redo10_tmp -> #ib_redo15_tmp */
+  err = log_rename_unused_file(log.m_files_ctx, file_id, next_unused_id);
+  ut_a(err == DB_SUCCESS);
+
+  /* For example: resize #ib_redo15_tmp to innodb_redo_log_capacity / 32 */
+  err = log_resize_unused_file(log.m_files_ctx, next_unused_id, unused_file_size);
+  ut_a(err == DB_SUCCESS);
+
+  log.m_unused_files_count++;
+  log.m_files.erase(file_id);      // ★ 从 used 集合移除，但仍留在磁盘上（作为 _tmp）
+  return true;
+}
+```
+
+★ **这就是"循环"能低成本运转的关键**：不 `unlink` 再 `create`（那要走文件系统元数据、分配块、可能触发碎片），而是**改个名字 + resize 就复用**。`m_unused_files_count` 记录池子大小，`log_files_next_unused_id()` 给出新名字。所有 32 个文件在稳态下就是"改名 → 写 → 改名"的循环，磁盘上始终有 `innodb_redo_log_capacity` 大小的文件。
+
+**真删：`log_files_remove_consumed_file`**——只在"不需要更多 `_tmp` 文件"时发生（容量缩小、或文件尺寸不匹配无法复用）：
+
+```cpp
+static bool log_files_remove_consumed_file(log_t &log, Log_file_id file_id) {
+  ut_a(log.m_files.begin()->m_id == file_id);   // ★ 只能删最旧的
+  ut_a(log.m_files.begin()->m_consumed);        // ★ 且必须已被消费
+  return log_files_remove_file(log, file_id) == DB_SUCCESS;
+}
+```
+
+两个断言把边界钉死：**删除只能从 oldest 开始、且必须已被所有 consumer 越过**。这与"消费者模型"直接呼应——`oldest_needed_lsn` 之后的文件一律不许删。
+
+**创建 unused 文件：`log_files_create_next_as_unused_if_needed`**
+
+```cpp
+static void log_files_create_next_as_unused_if_needed(log_t &log) {
+  const os_offset_t unused_file_size = log.m_capacity.next_file_size();
+  if (!log_files::might_create_unused_file(log, unused_file_size)) return;
+
+  const Log_file_id file_id = log_files_next_unused_id(log);
+  const dberr_t err = log_create_unused_file(log.m_files_ctx, file_id, unused_file_size);
+  if (err == DB_SUCCESS) log.m_unused_files_count++;
+}
+```
+
+它补的是"池子不够"的场景：recycle 只存在于文件被消费时；若一开始 unused 池是空的（首次启动、容量调大），需要主动创建。
+
+**四个函数串起来的稳态环路**：
+
+```
+写入推进 → 当前文件写满
+   └─ produce_file：建下一个 + 标记旧文件 full + 切 current_file
+        │
+   旧文件超期（所有 consumer 越过）
+   └─ process_consumed_files：快照 id → 逐个
+        └─ might_recycle_file？──是──► recycle_file：改名 _tmp + resize → unused 池 +1
+                                └─否──► remove_consumed_file：真删
+        └─ update_capacity_limits（重算 logical_size / checkpoint_age）
+```
 
 ### 消费者（consumer）模型
 

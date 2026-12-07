@@ -728,7 +728,7 @@ class Opt_hints {
 
 - `Opt_hints_global`（:350）：额外持 `max_exec_time`、`sys_var_hint`
 - `Opt_hints_qb`（:372）：额外持 `select_number`、`subquery_hint`/`semijoin_hint`、`join_order_hints` 数组
-- `Opt_hints_table`（:549）：额外持 `keyinfo_array`、6 个 compound key hint
+- `Opt_hints_table`（:549）：额外持 `keyinfo_array`、6 个 compound key hint——`index_merge` / `skip_scan` 用裸 `Compound_key_hint`（只有 `key_map` 与冲突判定），`index` 用 `Glob_index_key_hint`（`INDEX` / `NO_INDEX` 覆盖全表），`join_index` / `group_index` / `order_index` 共用 `Index_key_hint`（`JOIN_INDEX` / `GROUP_INDEX` / `ORDER_INDEX` 及其 `NO_` 形式，三者只差在 `is_hint_conflicting`）
 - `Opt_hints_key`（:641）：仅重写 `append_name`
 
 **★ 基类的两个关键方法**（★ `set_switch` 的返回值就是"冲突信号"）：

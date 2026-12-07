@@ -1619,6 +1619,621 @@ threshold = std::min(static_cast<page_no_t>(64 - srv_read_ahead_threshold),
 
 > **为什么需要预读**：迭代器模型是"一次一行"，天然产生随机读。预读是数据库把"逻辑上连续"翻译成"物理上批量"的手段。**在 SSD/云盘上收益变小甚至变负**（预读进来的页可能用不上，白占 BP 与 I/O），所以 SSD 环境常见做法是关掉随机预读。
 
+#### 中点插入：`buf_LRU_add_block_low`
+
+`storage/innobase/buf/buf0lru.cc:1656-1717`：
+
+```c
+static inline void buf_LRU_add_block_low(buf_page_t *bpage, bool old) {
+  buf_pool_t *buf_pool = buf_pool_from_bpage(bpage);
+
+  ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+
+  ut_a(buf_page_in_file(bpage));
+  ut_ad(!bpage->in_LRU_list);
+
+  if (!old || (UT_LIST_GET_LEN(buf_pool->LRU) < BUF_LRU_OLD_MIN_LEN)) {
+    UT_LIST_ADD_FIRST(buf_pool->LRU, bpage);
+
+    bpage->freed_page_clock = buf_pool->freed_page_clock;
+  } else {
+    UT_LIST_INSERT_AFTER(buf_pool->LRU, buf_pool->LRU_old, bpage);
+
+    buf_pool->LRU_old_len++;
+  }
+
+  ut_d(bpage->in_LRU_list = true);
+
+  incr_LRU_size_in_bytes(bpage, buf_pool);
+
+  if (UT_LIST_GET_LEN(buf_pool->LRU) > BUF_LRU_OLD_MIN_LEN) {
+    ut_ad(buf_pool->LRU_old);
+
+    /* Adjust the length of the old block list if necessary */
+
+    buf_page_set_old(bpage, old);
+    buf_LRU_old_adjust_len(buf_pool);
+
+  } else if (UT_LIST_GET_LEN(buf_pool->LRU) == BUF_LRU_OLD_MIN_LEN) {
+    /* The LRU list is now long enough for LRU_old to become
+    defined: init it */
+
+    buf_LRU_old_init(buf_pool);
+  } else {
+    buf_page_set_old(bpage, buf_pool->LRU_old != nullptr);
+  }
+  ...
+```
+
+/* 【注】★ 两个边界条件常被忽略：① LRU 长度 < `BUF_LRU_OLD_MIN_LEN`(512) 时
+   **根本没有 old 段**，新页一律插到头部；② 恰好等于 512 时**初始化** old 段。
+   所以"中点替换"只在 BP 装到 8 MB 以上才真正生效。 */
+
+#### old 段比例怎么维持：不是精确维持，而是带 20 的容差
+
+`storage/innobase/buf/buf0lru.cc:1444-1509`：
+
+```c
+/** Calculates the desired number for the old blocks list.
+@param[in]      buf_pool        buffer pool instance */
+static size_t calculate_desired_LRU_old_size(const buf_pool_t *buf_pool) {
+  return std::min(UT_LIST_GET_LEN(buf_pool->LRU) *
+                      static_cast<size_t>(buf_pool->LRU_old_ratio) /
+                      BUF_LRU_OLD_RATIO_DIV,
+                  UT_LIST_GET_LEN(buf_pool->LRU) -
+                      (BUF_LRU_OLD_TOLERANCE + BUF_LRU_NON_OLD_MIN_LEN));
+}
+...
+  old_len = buf_pool->LRU_old_len;
+  new_len = calculate_desired_LRU_old_size(buf_pool);
+
+  for (;;) {
+    buf_page_t *LRU_old = buf_pool->LRU_old;
+    ...
+    if (old_len + BUF_LRU_OLD_TOLERANCE < new_len) {
+      buf_pool->LRU_old = LRU_old = UT_LIST_GET_PREV(LRU, LRU_old);
+      old_len = ++buf_pool->LRU_old_len;
+      buf_page_set_old(LRU_old, true);
+
+    } else if (old_len > new_len + BUF_LRU_OLD_TOLERANCE) {
+      buf_pool->LRU_old = UT_LIST_GET_NEXT(LRU, LRU_old);
+      old_len = --buf_pool->LRU_old_len;
+      buf_page_set_old(LRU_old, false);
+    } else {
+      return;
+    }
+  }
+}
+```
+
+相关常量（`buf0lru.cc:60-74`、`:102-109`、`include/buf0lru.h:57-59`、`:216-232`）：
+
+```c
+constexpr uint32_t BUF_LRU_OLD_TOLERANCE = 20;
+
+/** The minimum amount of non-old blocks when the LRU_old list exists */
+constexpr uint32_t BUF_LRU_NON_OLD_MIN_LEN = 5;
+```
+
+```c
+/** Minimum LRU list length for which the LRU_old pointer is defined
+8 megabytes of 16k pages */
+constexpr uint32_t BUF_LRU_OLD_MIN_LEN = 8 * 1024 / 16;
+
+/** The denominator of buf_pool->LRU_old_ratio. */
+constexpr uint32_t BUF_LRU_OLD_RATIO_DIV = 1024;
+/** Maximum value of buf_pool->LRU_old_ratio. */
+constexpr uint32_t BUF_LRU_OLD_RATIO_MAX = BUF_LRU_OLD_RATIO_DIV;
+/** Minimum value of buf_pool->LRU_old_ratio. */
+constexpr uint32_t BUF_LRU_OLD_RATIO_MIN = 51;
+```
+
+/* 【注】★ 数值：`BUF_LRU_OLD_MIN_LEN = 512`、`RATIO_DIV = 1024`、`RATIO_MIN = 51`
+   （≈5%）、`RATIO_MAX = 1024`、`TOLERANCE = 20`。
+   所谓"3/8"的默认值来自 `buf_LRU_old_ratio_update(100 * 3 / 8, false)`（`buf0buf.cc:1538-1539`）
+   与 sysvar 默认 `100*3/8 = 37`，**不存在** `BUF_LRU_OLD_RATIO_DEFAULT` 这个常量。
+   ★ 为什么用容差 20：把 O(n) 的"精确维持"降成"只在偏离超过 20 时才动指针"——
+   每次插入都精确维持会让中点指针抖动且开销大。 */
+
+`buf_LRU_old_init()` 的做法很讨巧——**先把全部标 old，再交给 adjust 收敛**（`buf0lru.cc:1511-1536`）：
+
+```c
+  /* We first initialize all blocks in the LRU list as old and then use
+  the adjust function to move the LRU_old pointer to the right
+  position */
+
+  for (buf_page_t *bpage = UT_LIST_GET_LAST(buf_pool->LRU); bpage != nullptr;
+       bpage = UT_LIST_GET_PREV(LRU, bpage)) {
+    ...
+    /* This loop temporarily violates the
+    assertions of buf_page_set_old(). */
+    bpage->old = true;
+  }
+
+  buf_pool->LRU_old = UT_LIST_GET_FIRST(buf_pool->LRU);
+  buf_pool->LRU_old_len = UT_LIST_GET_LEN(buf_pool->LRU);
+
+  buf_LRU_old_adjust_len(buf_pool);
+```
+
+#### 升 young：`buf_LRU_make_block_young` 本身不含时间判据
+
+```c
+/** Moves a block to the start of the LRU list.
+@param[in]      bpage   control block */
+void buf_LRU_make_block_young(buf_page_t *bpage) {
+  buf_pool_t *buf_pool = buf_pool_from_bpage(bpage);
+
+  ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+
+  if (bpage->old) {
+    buf_pool->stat.n_pages_made_young++;
+  }
+
+  buf_LRU_remove_block(bpage);
+  buf_LRU_add_block_low(bpage, false);
+}
+```
+
+★ **`innodb_old_blocks_time` 的判据在 `buf_page_peek_if_too_old()`**（`include/buf0buf.ic:163-203`），变量真名是 `buf_LRU_old_threshold`（不是 `buf_LRU_old_threshold_ms`，也不是 `srv_old_blocks_time`）：
+
+```c
+/** Move blocks to "new" LRU list only if the first access was at
+least this many milliseconds ago.  Not protected by any mutex or latch. */
+uint buf_LRU_old_threshold;
+std::chrono::milliseconds get_buf_LRU_old_threshold() {
+  return std::chrono::milliseconds{buf_LRU_old_threshold};
+}
+```
+
+```c
+static inline bool buf_page_peek_if_too_old(const buf_page_t *bpage) {
+  buf_pool_t *buf_pool = buf_pool_from_bpage(bpage);
+
+  if (buf_pool->freed_page_clock == 0) {
+    /* If eviction has not started yet, do not update the
+    statistics or move blocks in the LRU list.  This is
+    either the warm-up phase or an in-memory workload. */
+    return false;
+  } else if (get_buf_LRU_old_threshold() != std::chrono::seconds::zero() &&
+             bpage->old) {
+    const auto access_time = buf_page_is_accessed(bpage);
+
+    if (access_time != std::chrono::steady_clock::time_point{} &&
+        (std::chrono::steady_clock::now() - access_time) >=
+            get_buf_LRU_old_threshold()) {
+      return true;
+    }
+
+    buf_pool->stat.n_pages_not_made_young++;
+    return false;
+  } else {
+    return (!buf_page_peek_if_young(bpage));
+  }
+}
+```
+
+/* 【注】① `freed_page_clock == 0`（还没开始淘汰）时**一律不升 young**——
+   预热期/纯内存负载下不用做无用功；② 比的是**首次访问时间**（`buf_page_is_accessed`），
+   不是最近访问；③ 另一个分支用 `buf_page_peek_if_young()` 按"距 MRU 的距离"判断，
+   公式里 `curr_size * (1024 - LRU_old_ratio) / (1024 * 4)`。 */
+
+#### victim 选择：先 unzip LRU，再 common LRU
+
+```c
+bool buf_LRU_scan_and_free_block(buf_pool_t *buf_pool, bool scan_all) {
+  bool freed = false;
+  bool use_unzip_list = UT_LIST_GET_LEN(buf_pool->unzip_LRU) > 0;
+
+  mutex_enter(&buf_pool->LRU_list_mutex);
+
+  if (use_unzip_list) {
+    freed = buf_LRU_free_from_unzip_LRU_list(buf_pool, scan_all);
+  }
+
+  if (!freed) {
+    freed = buf_LRU_free_from_common_LRU_list(buf_pool, scan_all);
+  }
+  ...
+```
+
+两条扫描链（`buf0lru.cc:1090-1155`、`:1041-1088`）：
+
+```c
+/** Try to free a clean page from the common LRU list.
+@param[in]      scan_all        scan whole LRU list if true, otherwise scan
+                                only up to BUF_LRU_SEARCH_SCAN_THRESHOLD
+@return true if freed */
+static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
+                                              bool scan_all) {
+  ...
+  for (buf_page_t *bpage = buf_pool->lru_scan_itr.start();
+       bpage != nullptr && !freed &&
+       (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
+       ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
+    ...
+    if (bpage->was_stale()) {
+      freed = buf_page_free_stale(buf_pool, bpage);
+    } else {
+      mutex_enter(block_mutex);
+
+      if (buf_flush_ready_for_replace(bpage)) {
+        freed = buf_LRU_free_page(bpage, true);
+      }
+
+      if (!freed) {
+        mutex_exit(block_mutex);
+      }
+    }
+
+    if (freed && accessed == std::chrono::steady_clock::time_point{}) {
+      /* Keep track of pages that are evicted without
+      ever being accessed. This gives us a measure of
+      the effectiveness of readahead */
+      ++buf_pool->stat.n_ra_pages_evicted;
+    }
+    ...
+```
+
+```c
+/** We scan these many blocks when looking for a clean page to evict
+during LRU eviction. */
+static const ulint BUF_LRU_SEARCH_SCAN_THRESHOLD = 100;
+```
+
+```c
+ulong srv_LRU_scan_depth = 1024;
+```
+
+/* 【注】★ common LRU 侧窗口 **100**，unzip LRU 侧用 `srv_LRU_scan_depth`（默认 **1024**）。
+   ★ 不存在 `BUF_LRU_FREE_SEARCH_LEN`。② 那条 `n_ra_pages_evicted` 统计很实用：
+   **被淘汰时从未被访问过的页数**——它直接衡量预读的"浪费率"。 */
+
+"该扫哪条链"由 `buf_LRU_evict_from_unzip_LRU()` 决定（`buf0lru.cc:181-220`）：
+
+```c
+  /* If unzip_LRU is at most 10% of the size of the LRU list,
+  then use the LRU.  This slack allows us to keep hot
+  decompressed pages in the buffer pool. */
+  if (UT_LIST_GET_LEN(buf_pool->unzip_LRU) <=
+      UT_LIST_GET_LEN(buf_pool->LRU) / 10) {
+    return false;
+  }
+  ...
+  ulint io_avg =
+      buf_LRU_stat_sum.io / BUF_LRU_STAT_N_INTERVAL + buf_LRU_stat_cur.io;
+
+  ulint unzip_avg =
+      buf_LRU_stat_sum.unzip / BUF_LRU_STAT_N_INTERVAL + buf_LRU_stat_cur.unzip;
+
+  /* Decide based on our formula.  If the load is I/O bound
+  (unzip_avg is smaller than the weighted io_avg), evict an
+  uncompressed frame from unzip_LRU.  Otherwise we assume that
+  the load is CPU bound and evict from the regular LRU. */
+  return (unzip_avg <= io_avg * BUF_LRU_IO_TO_UNZIP_FACTOR);
+```
+
+```c
+static const ulint BUF_LRU_STAT_N_INTERVAL = 50;
+
+/** Co-efficient with which we multiply I/O operations to equate them
+with page_zip_decompress() operations. */
+static const ulint BUF_LRU_IO_TO_UNZIP_FACTOR = 50;
+```
+
+/* 【注】★ 判据是"**一次 I/O ≈ 50 次解压**"：若解压次数少于 I/O×50，说明负载是
+   I/O 密集（内存里解压帧不值钱，先扔解压帧）；反之是 CPU 密集，直接扔整页。
+   统计是 **50 个 1 秒区间的滑动平均**（`buf_LRU_stat_update()` 每秒被调用一次）。 */
+
+#### 取不到 free block：三阶段升级
+
+`buf_LRU_get_free_block()` 的函数头注释就是完整协议（`buf0lru.cc:1303-1326`）：
+
+```c
+/** Returns a free block from the buf_pool. The block is taken off the
+free list. If free list is empty, blocks are moved from the end of the
+LRU list to the free list.
+This function is called from a user thread when it needs a clean
+block to read in a page. Note that we only ever get a block from
+the free list. Even when we flush a page or find a page in LRU scan
+we put it to free list to be used.
+* iteration 0:
+  * get a block from free list, success:done
+  * if buf_pool->try_LRU_scan is set
+    * scan LRU up to srv_LRU_scan_depth to find a clean block
+    * the above will put the block on free list
+    * success:retry the free list
+  * flush one dirty page from tail of LRU to disk
+    * the above will put the block on free list
+    * success: retry the free list
+* iteration 1:
+  * same as iteration 0 except:
+    * scan whole LRU list
+    * scan LRU list even if buf_pool->try_LRU_scan is not set
+* iteration > 1:
+  * same as iteration 1 but sleep 10ms
+@return the free control block, in state BUF_BLOCK_READY_FOR_USE */
+```
+
+/* 【注】★ 这就是"性能悬崖"的精确形状：**第 0 轮只扫尾部、不睡**；第 1 轮扫全表、不睡；
+   **第 2 轮起每轮 sleep 10 ms**。对应 `Innodb_buffer_pool_wait_free` 只在
+   `n_iterations > 1` 时递增。 */
+
+收尾（`buf0lru.cc:1408-1442`）：
+
+```c
+  if (!srv_read_only_mode) {
+    os_event_set(buf_flush_event);
+  }
+
+  if (n_iterations > 1) {
+    MONITOR_INC(MONITOR_LRU_GET_FREE_WAITS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ...
+  if (!buf_flush_single_page_from_LRU(buf_pool)) {
+    MONITOR_INC(MONITOR_LRU_SINGLE_FLUSH_FAILURE_COUNT);
+    ++flush_failures;
+  }
+
+  srv_stats.buf_pool_wait_free.add(n_iterations, 1);
+
+  n_iterations++;
+
+  goto loop;
+```
+
+/* 【注】★ 兜底不是"等 page cleaner"，而是**自己** `os_event_set(buf_flush_event)` 催一下，
+   同时自己单页刷。这就是用户线程被拖进刷脏的路径。 */
+
+单页刷（`buf0flu.cc:2153-2236`，节选）：
+
+```c
+/** This function picks up a single page from the tail of the LRU
+list, flushes it (if it is dirty), removes it from page_hash and LRU
+list and puts it on the free list. It is called from user threads when
+they are unable to find a replaceable page at the tail of the LRU
+list i.e.: when the background LRU flushing in the page_cleaner thread
+is not fast enough to keep pace with the workload.
+@return true if success. */
+bool buf_flush_single_page_from_LRU(buf_pool_t *buf_pool) {
+  ...
+      if (buf_flush_ready_for_replace(bpage)) {
+        /* block is ready for eviction i.e., it is
+        clean and is not IO-fixed or buffer fixed. */
+
+        if (buf_LRU_free_page(bpage, true)) {
+          freed = true;
+          break;
+        }
+        ...
+      } else if (buf_flush_ready_for_flush(bpage, BUF_FLUSH_SINGLE_PAGE)) {
+        /* Block is ready for flush. Try and dispatch an IO
+        request. We'll put it on free list in IO completion
+        routine if it is not buffer fixed. ...
+
+        Note: There is no guarantee that this page has actually
+        been freed, only that it has been flushed to disk */
+
+        freed = buf_flush_page(buf_pool, bpage, BUF_FLUSH_SINGLE_PAGE, true);
+```
+
+"能淘汰" vs "能刷" 是两个判定（`buf0flu.cc:685-706`、`:708-780`）：
+
+```c
+bool buf_flush_ready_for_replace(buf_page_t *bpage) {
+  ...
+  /* We can't replace a page that is fixed in any way.*/
+  if (!buf_page_can_relocate(bpage)) {
+    return false;
+  }
+  /* We can replace it if it is stale, but only if the page is not fixed. */
+  if (bpage->was_stale()) {
+    return true;
+  }
+  return !bpage->is_dirty();
+}
+```
+
+```c
+  if (!bpage->is_dirty() ||
+      (atomic ? bpage->get_io_fix() != BUF_IO_NONE : bpage->was_io_fixed())) {
+    return false;
+  }
+
+  ut_ad(bpage->in_flush_list);
+
+  switch (flush_type) {
+    case BUF_FLUSH_LIST:
+      return (buf_page_get_state(bpage) != BUF_BLOCK_REMOVE_HASH);
+    case BUF_FLUSH_LRU:
+    case BUF_FLUSH_SINGLE_PAGE:
+      return true;
+```
+
+/* 【注】★ `buf_flush_ready_for_flush_gen(bpage, type, atomic)` 的 `atomic` 参数很关键：
+   `atomic=false` 即 `buf_flush_was_ready_for_flush()`——**允许读到过期状态**，
+   因为它只做启发式预检（不持 block mutex）；`atomic=true` 才是精确判定。
+   注释里解释了锁序约束：`buf_flush_insert_into_flush_list()` 是
+   SYNC_BUF_BLOCK → SYNC_BUF_FLUSH_LIST，反过来就会死锁。 */
+
+#### hazard pointer：删页前先把别人的游标挪走
+
+```c
+/** Adjust LRU hazard pointers if needed. */
+void buf_LRU_adjust_hp(buf_pool_t *buf_pool, const buf_page_t *bpage) {
+  buf_pool->lru_hp.adjust(bpage);
+  buf_pool->lru_scan_itr.adjust(bpage);
+  buf_pool->single_scan_itr.adjust(bpage);
+}
+```
+
+```c
+  /* Important that we adjust the hazard pointers before removing
+  bpage from the LRU list. */
+  buf_LRU_adjust_hp(buf_pool, bpage);
+```
+
+```c
+void LRUHp::adjust(const buf_page_t *bpage) {
+  ut_ad(bpage);
+
+  /** We only support reverse traversal for now. */
+  if (is_hp(bpage)) {
+    m_hp = UT_LIST_GET_PREV(LRU, m_hp);
+  }
+
+  ut_ad(!m_hp || m_hp->in_LRU_list);
+}
+
+buf_page_t *LRUItr::start() {
+  ut_ad(mutex_own(m_mutex));
+
+  if (!m_hp || m_hp->old) {
+    m_hp = UT_LIST_GET_LAST(m_buf_pool->LRU);
+  }
+
+  return (m_hp);
+}
+```
+
+/* 【注】★ 三个游标（`lru_hp` / `lru_scan_itr` / `single_scan_itr`）都要挪。
+   这是 LRU 扫描能**边扫边放锁**的前提：别的线程删掉了你游标指向的页，
+   你的游标会自动退到前一项而不是悬空。 */
+
+#### 线性预读：先查"这一片是不是被顺序访问过"
+
+`buf0rea.cc:334-421`（节选）：
+
+```c
+  /* check if readahead is disabled */
+  if (!srv_read_ahead_threshold) {
+    return (0);
+  }
+  ...
+  low = (page_id.page_no() / buf_read_ahead_linear_area) *
+        buf_read_ahead_linear_area;
+  high = (page_id.page_no() / buf_read_ahead_linear_area + 1) *
+         buf_read_ahead_linear_area;
+
+  if ((page_id.page_no() != low) && (page_id.page_no() != high - 1)) {
+    /* This is not a border page of the area: return */
+
+    return (0);
+  }
+  ...
+  if (buf_pool->n_pend_reads >
+      buf_pool->curr_size / BUF_READ_AHEAD_PEND_LIMIT) {
+    return (0);
+  }
+  ...
+  /* How many out of order accessed pages can we ignore
+  when working out the access pattern for linear readahead */
+  threshold = std::min(static_cast<page_no_t>(64 - srv_read_ahead_threshold),
+                       buf_pool->read_ahead_area);
+```
+
+/* 【注】★ 三条常被略过的前提：① 只有**边界页**（area 的首或尾）才触发；
+   ② `n_pend_reads > curr_size / 2` 时不预读（防止 BP 被 io-fixed 页灌满）；
+   ③ `srv_read_ahead_threshold` 是**反着用**的——阈值越大越宽松
+   （`threshold = 64 - 56 = 8`，即允许 8 个页"不按顺序"）。 */
+
+顺序性检查与 LRU 一个 I/O 的记账（`buf0rea.cc:423-476`、`:540-590`）：
+
+```c
+  for (i = low; i < high; i++) {
+    bpage = buf_page_hash_get_s_locked(buf_pool, page_id_t(page_id.space(), i),
+                                       &hash_lock);
+
+    if (bpage == nullptr || buf_page_is_accessed(bpage) ==
+                                std::chrono::steady_clock::time_point{}) {
+      /* Not accessed */
+      fail_count++;
+
+    } else if (pred_bpage) {
+      /* Note that buf_page_is_accessed() returns
+      the time of the first access.  If some blocks
+      of the extent existed in the buffer pool at
+      the time of a linear access pattern, the first
+      access times may be nonmonotonic, even though
+      the latest access times were linear.  The
+      threshold (srv_read_ahead_factor) should help
+      a little against this. */
+      ...
+      if (res != 0 && res != asc_or_desc) {
+        fail_count++;
+      }
+    }
+```
+
+```c
+  /* Read ahead is considered one I/O operation for the purpose of
+  LRU policy decision. */
+  buf_LRU_stat_inc_io();
+
+  buf_pool->stat.n_ra_pages_read += count;
+```
+
+/* 【注】★ 那句注释解释了一个反直觉的实现细节：`buf_page_is_accessed()` 记的是
+   **首次**访问时间，所以"顺序扫描"可能表现为**非单调**——这正是要留
+   threshold 容差的原因。另：整次预读只记 **1 次 I/O**（`buf_LRU_stat_inc_io()`），
+   所以不会把 `buf_LRU_evict_from_unzip_LRU` 的 I/O 统计吹大。 */
+
+#### 随机预读：阈值是**内联函数**，不是宏
+
+```c
+/** There must be at least this many pages in buf_pool in the area to start
+a random read-ahead */
+inline page_no_t BUF_READ_AHEAD_RANDOM_THRESHOLD(const buf_pool_t *b) {
+  return 5 + b->read_ahead_area / 8;
+}
+```
+
+```c
+  if (!srv_random_read_ahead) {
+    /* Disabled by user */
+    return (0);
+  }
+  ...
+      if (recent_blocks >= BUF_READ_AHEAD_RANDOM_THRESHOLD(buf_pool)) {
+        rw_lock_s_unlock(hash_lock);
+        goto read_ahead;
+      }
+```
+
+```c
+bool srv_random_read_ahead = false;
+```
+
+/* 【注】① `BUF_READ_AHEAD_RANDOM_THRESHOLD` 是**带参内联函数**（`5 + read_ahead_area/8`），
+   不是常量宏；② 随机预读**默认关闭**（`srv_random_read_ahead = false`），线性预读默认开；
+   ③ 判据是"area 内有 ≥ 阈值个页**既被访问过、又靠近 MRU 端**（`buf_page_peek_if_young`）"。 */
+
+area 大小怎么算（`buf0buf.cc:1302-1304`、`:296-300`）：
+
+```c
+    buf_pool->read_ahead_area = static_cast<page_no_t>(
+        std::min(BUF_READ_AHEAD_PAGES,
+                 ut_2_power_up(buf_pool->curr_size / BUF_READ_AHEAD_PORTION)));
+```
+
+```c
+/** Number of pages to read ahead */
+static const ulint BUF_READ_AHEAD_PAGES = 64;
+/** The maximum portion of the buffer pool that can be used for the
+read-ahead buffer.  (Divide buf pool size by this amount) */
+static const ulint BUF_READ_AHEAD_PORTION = 32;
+```
+
+```c
+/** If there are buf_pool->curr_size per the number below pending reads, then
+read-ahead is not done: this is to prevent flooding the buffer pool with
+i/o-fixed buffer blocks */
+static constexpr uint32_t BUF_READ_AHEAD_PEND_LIMIT = 2;
+```
+
+★ **不存在的常量**（勿引用）：`BUF_READ_AHEAD_AREA`（只在 `buf0buf.ic:823` 的注释里被提到）、`BUF_READ_AHEAD_LINEAR_THRESHOLD`、`BUF_LRU_OLD_RATIO_DEFAULT`、`BUF_LRU_FREE_SEARCH_LEN`、`buf0lru.ic` 这个头文件。真实入口也没有 `Buf_fetch::read_ahead`——是 `Buf_fetch<T>::read_page()` 尾部调随机预读、`single_page()` 尾部调线性预读。
+
 ### 脏页刷盘（写路径）
 
 #### 脏页生成与 flush_list
@@ -3154,6 +3769,563 @@ void buf_resize_thread() {
 ★ **其它线程的配合**（并发安全的另一半）：`buf_LRU_get_free_block()` 在缩放期不再分配待撤区的块；`buf_LRU_free_page()` 把命中待撤区的块挂进 `withdraw` 而非 `free`；`buf_buddy_alloc_low()` 跳过 `buf_frame_will_withdrawn()` 的帧；page cleaner 的 `scan_depth` 计算也计入 `buf_get_withdraw_depth()`。
 
 > ★ **`buf_resize_thread` 没有 `create_internal_thd()`**（对比 `dict_stats_thread` 有）——它只操作内存 chunk 与 bp 内部锁，不碰 DD/MDL。`lock0lock.cc` 里为此留了注释与 workaround：*"A workaround for buf_resize_thread() not using create_thd()"*，只在 debug 同步点临时造一个 THD。
+
+#### ★ page cleaner 的两个线程真名
+
+`buf_flush_page_cleaner_coordinator()` **不存在**。协调者真名 **`buf_flush_page_coordinator_thread()`**，worker 真名 **`buf_flush_page_cleaner_thread()`**。
+
+worker（`storage/innobase/buf/buf0flu.cc:3606-3628`）——全文只有 20 行：
+
+```c
+/** Worker thread of page_cleaner. */
+static void buf_flush_page_cleaner_thread() {
+#ifdef UNIV_LINUX
+  /* linux might be able to set different setting for each thread
+  worth to try to set high priority for page cleaner threads */
+  if (buf_flush_page_cleaner_set_priority(buf_flush_page_cleaner_priority)) {
+    ib::info(ER_IB_MSG_129)
+        << "page_cleaner worker priority: " << buf_flush_page_cleaner_priority;
+  }
+#endif /* UNIV_LINUX */
+
+  for (;;) {
+    os_event_wait(page_cleaner->is_requested);
+
+    ut_d(buf_flush_page_cleaner_disabled_loop());
+
+    if (!page_cleaner->is_running) {
+      break;
+    }
+
+    pc_flush_slot();
+  }
+}
+```
+
+协调者的**阶段 A**——恢复期间先响应刷脏请求（`buf0flu.cc:3214-3252`）：
+
+```c
+  while (!srv_read_only_mode &&
+         srv_shutdown_state.load() < SRV_SHUTDOWN_CLEANUP &&
+         recv_sys->spaces != nullptr) {
+    /* treat flushing requests during recovery. */
+    ulint n_flushed_lru = 0;
+    ulint n_flushed_list = 0;
+
+    os_event_wait(recv_sys->flush_start);
+    ...
+    switch (recv_sys->flush_type) {
+      case BUF_FLUSH_LRU:
+        /* Flush pages from end of LRU if required */
+        pc_request(0, LSN_MAX);
+        while (pc_flush_slot() > 0) {
+        }
+        pc_wait_finished(&n_flushed_lru, &n_flushed_list);
+        break;
+
+      case BUF_FLUSH_LIST:
+        /* Flush all pages */
+        do {
+          pc_request(ULINT_MAX, LSN_MAX);
+          while (pc_flush_slot() > 0) {
+          }
+        } while (!pc_wait_finished(&n_flushed_lru, &n_flushed_list));
+        break;
+```
+
+**阶段 B**——主循环（`buf0flu.cc:3265-3464`，节选）：
+
+```c
+    const bool is_server_active = is_withdrawing || was_server_active ||
+                                  srv_check_activity(last_activity);
+
+    /* The page_cleaner skips sleep if the server is
+    idle and there are no pending IOs in the buffer pool
+    and there is work to do. */
+    if ((is_server_active || buf_get_n_pending_read_ios() || n_flushed == 0) &&
+        !is_sync_flush) {
+      ret_sleep = pc_sleep_if_needed(loop_start_time + std::chrono::seconds{1},
+                                     sig_count);
+      ...
+    } else if (std::chrono::steady_clock::now() >
+               loop_start_time + std::chrono::seconds{1}) {
+      ret_sleep = OS_SYNC_TIME_EXCEEDED;
+    } else {
+      ret_sleep = 0;
+    }
+    ...
+    if (is_sync_flush || is_server_active) {
+      ulint n_to_flush;
+
+      /* Estimate pages from flush_list to be flushed */
+      if (is_sync_flush) {
+        n_to_flush =
+            Adaptive_flush::page_recommendation(last_pages, true, lsn_limit);
+        last_pages = 0;
+        /* Flush n_to_flush pages or stop if you reach lsn_limit earlier.
+        This is because in sync-flush mode we want finer granularity of
+        flushes through all BP instances. */
+      } else if (ret_sleep == OS_SYNC_TIME_EXCEEDED) {
+        n_to_flush =
+            Adaptive_flush::page_recommendation(last_pages, false, LSN_MAX);
+        lsn_limit = LSN_MAX;
+        last_pages = 0;
+      } else {
+        n_to_flush = 0;
+        lsn_limit = 0;
+      }
+
+      /* Request flushing for threads */
+      pc_request(n_to_flush, lsn_limit);
+
+      const auto flush_start = std::chrono::steady_clock::now();
+
+      /* Coordinator also treats requests */
+      while (pc_flush_slot() > 0) {
+        /* No op */
+      }
+      ...
+      /* Wait for all slots to be finished */
+      pc_wait_finished(&n_flushed_lru, &n_flushed_list);
+
+      if (n_flushed_list > 0 || n_flushed_lru > 0) {
+        buf_flush_stats(n_flushed_list, n_flushed_lru);
+      }
+      ...
+    } else if (ret_sleep == OS_SYNC_TIME_EXCEEDED && srv_idle_flush_pct) {
+      /* no activity, slept enough */
+      buf_flush_lists(PCT_IO(srv_idle_flush_pct), LSN_MAX, &n_flushed);
+```
+
+/* 【注】★ 三处值得记：① 协调者**自己也干活**（`while (pc_flush_slot() > 0)`），
+   不是只发号施令——worker 数 = `innodb_page_cleaners - 1`；
+   ② 空闲时不再走 slot 机制，而是直接 `buf_flush_lists(PCT_IO(srv_idle_flush_pct))`；
+   ③ 每轮上限 1 秒（`pc_sleep_if_needed(loop_start_time + 1s, ...)`），超时就打
+   "Page cleaner took Nms to flush..." 告警。 */
+
+#### slot 状态机：四态 + 两个 event
+
+```c
+/** State for page cleaner array slot */
+enum page_cleaner_state_t {
+  /** Not requested any yet.
+  Moved from FINISHED by the coordinator. */
+  PAGE_CLEANER_STATE_NONE = 0,
+  /** Requested but not started flushing.
+  Moved from NONE by the coordinator. */
+  PAGE_CLEANER_STATE_REQUESTED,
+  /** Flushing is on going.
+  Moved from REQUESTED by the worker. */
+  PAGE_CLEANER_STATE_FLUSHING,
+  /** Flushing was finished.
+  Moved from FLUSHING by the worker. */
+  PAGE_CLEANER_STATE_FINISHED
+};
+```
+
+```c
+/** Page cleaner structure common for all threads */
+struct page_cleaner_t {
+  ib_mutex_t mutex;        /*!< mutex to protect whole of
+                           page_cleaner_t struct and
+                           page_cleaner_slot_t slots. */
+  os_event_t is_requested; /*!< event to activate worker
+                           threads. */
+  os_event_t is_finished;  /*!< event to signal that all
+                           slots were finished. */
+  bool requested;          /*!< true if requested pages
+                           to flush */
+  lsn_t lsn_limit;         /*!< upper limit of LSN to be
+                           flushed */
+  ulint n_slots;           /*!< total number of slots */
+  ulint n_slots_requested;
+  ulint n_slots_flushing;
+  ulint n_slots_finished;
+  std::chrono::milliseconds flush_time;
+  ulint flush_pass;
+  ut::unique_ptr<page_cleaner_slot_t[]> slots;
+  bool is_running;
+  ...
+};
+```
+
+/* 【注】★ 一个 slot 对应**一个 buffer pool 实例**，不是对应一个 worker。
+   所以 `innodb_page_cleaners` 与 `innodb_buffer_pool_instances` 是两个正交的维度——
+   N 个 worker 抢着处理 M 个 slot，谁先抢到谁做。 */
+
+`pc_request()` 的分摊（`buf0flu.cc:2880-2930`）：
+
+```c
+static void pc_request(ulint min_n, lsn_t lsn_limit) {
+  if (min_n != ULINT_MAX) {
+    /* Ensure that flushing is spread evenly amongst the
+    buffer pool instances. When min_n is ULINT_MAX
+    we need to flush everything up to the lsn limit
+    so no limit here. */
+    min_n = (min_n + srv_buf_pool_instances - 1) / srv_buf_pool_instances;
+  }
+  ...
+    /* slot->n_pages_requested was already set by
+    Adaptive_flush::page_recommendation() */
+
+    slot->state = PAGE_CLEANER_STATE_REQUESTED;
+  ...
+  os_event_set(page_cleaner->is_requested);
+```
+
+`pc_flush_slot()` 里"先 LRU 后 flush_list"（`buf0flu.cc:2932-3025`）：
+
+```c
+      /* Flush pages from end of LRU if required */
+      slot->n_flushed_lru = buf_flush_LRU_list(buf_pool);
+      ...
+        /* Flush pages from flush_list if required */
+        if (page_cleaner->requested) {
+          const auto flush_list_start = std::chrono::steady_clock::now();
+
+          slot->succeeded_list = buf_flush_do_batch(
+              buf_pool, BUF_FLUSH_LIST, slot->n_pages_requested,
+              page_cleaner->lsn_limit, &slot->n_flushed_list);
+          ...
+    slot->state = PAGE_CLEANER_STATE_FINISHED;
+    ...
+    if (page_cleaner->n_slots_requested == 0 &&
+        page_cleaner->n_slots_flushing == 0) {
+      os_event_set(page_cleaner->is_finished);
+    }
+```
+
+#### "这次刷多少"：`Adaptive_flush` 命名空间
+
+★ `page_cleaner_flush_pages_recommendation()` 与 `buf_flush_get_desired_flush_rate()` **在 8.0.39 都不存在**（全仓 0 命中）。真名是 **`Adaptive_flush::page_recommendation()`**（`buf0flu.cc:2756-2795`）：
+
+```c
+/** This function is called approximately once every second by the
+page_cleaner thread, unless it is sync flushing mode, in which case
+it is called every small round. Based on various factors it decides
+if there is a need to do flushing.
+@return number of pages recommended to be flushed */
+ulint page_recommendation(ulint last_pages_in, bool is_sync_flush,
+                          lsn_t sync_flush_limit_lsn) {
+  if (initialize(last_pages_in)) {
+    /* First time around. */
+    return (0);
+  }
+
+  /* No LSN based estimate if system LSN has not moved and not sync flush. */
+  bool skip_lsn = (prev_lsn == cur_iter_lsn && !is_sync_flush);
+
+  /* Compute and set average rates across multiple iterations,
+  if limit is reached. */
+  set_average();
+
+  /* Set page flush target based on LSN. */
+  auto n_pages =
+      skip_lsn ? 0
+               : set_flush_target_by_lsn(is_sync_flush, sync_flush_limit_lsn);
+
+  /* Estimate based on only dirty pages. We don't want to flush at lesser rate
+  as LSN based estimate may not represent the right picture for modifications
+  without redo logging - temp tables, bulk load and global redo off. */
+  n_pages = set_flush_target_by_page(n_pages);
+  ...
+```
+
+**脏页率那一档**（`buf0flu.cc:2479-2508`）：
+
+```c
+ulint get_pct_for_dirty() {
+  double dirty_pct = buf_get_modified_ratio_pct();
+
+  if (dirty_pct == 0.0) {
+    /* No pages modified */
+    return (0);
+  }
+
+  ut_a(srv_max_dirty_pages_pct_lwm <= srv_max_buf_pool_modified_pct);
+
+  if (srv_max_dirty_pages_pct_lwm == 0) {
+    /* The user has not set the option to preflush dirty
+    pages as we approach the high water mark. */
+    if (dirty_pct >= srv_max_buf_pool_modified_pct) {
+      /* We have crossed the high water mark of dirty
+      pages In this case we start flushing at 100% of
+      innodb_io_capacity. */
+      return (100);
+    }
+  } else if (dirty_pct >= srv_max_dirty_pages_pct_lwm) {
+    /* We should start flushing pages gradually. */
+    return (static_cast<ulint>((dirty_pct * 100) /
+                               (srv_max_buf_pool_modified_pct + 1)));
+  }
+
+  return (0);
+}
+```
+
+/* 【注】★ 这条解释了 `innodb_max_dirty_pages_pct_lwm` 的真实语义：
+   **为 0 时是"硬开关"**（越过 `max_dirty_pages_pct` 才 100% 全速刷）；
+   **非 0 时是"斜坡"**（从 lwm 开始按 `dirty_pct/(max+1)` 的比例渐渐提速）。 */
+
+**redo 水位那一档**（`buf0flu.cc:2510-2548`）——著名的公式在这里：
+
+```c
+/** Calculates if flushing is required based on redo generation rate.
+ @return percent of io_capacity to flush to manage redo space */
+ulint get_pct_for_lsn(lsn_t age) {
+  ...
+  log_files_capacity_get_limits(log, limit_for_free_check,
+                                limit_for_dirty_page_age);
+
+  double lsn_age_factor;
+  lsn_t af_lwm = (srv_adaptive_flushing_lwm * limit_for_free_check) / 100;
+
+  if (age < af_lwm) {
+    /* No adaptive flushing. */
+    return (0);
+  }
+
+  if (age < limit_for_dirty_page_age && !srv_adaptive_flushing) {
+    /* We have still not reached the max_async point and
+    the user has disabled adaptive flushing. */
+    return (0);
+  }
+  ...
+  lsn_age_factor = (age * 100.0) / limit_for_dirty_page_age;
+
+  ut_ad(srv_max_io_capacity >= srv_io_capacity);
+
+  return (static_cast<ulint>(((srv_max_io_capacity / srv_io_capacity) *
+                              (lsn_age_factor * sqrt(lsn_age_factor))) /
+                             7.5));
+}
+```
+
+/* 【注】★ 公式 = `(max_io_capacity / io_capacity) × (f × √f) / 7.5`，
+   其中 `f = age × 100 / limit_for_dirty_page_age`。**√ 与 1.5 次方**使得"越接近上限越陡"，
+   `/7.5` 把量纲压回 io_capacity 的百分比。 */
+
+速率的平均值（`buf0flu.cc:2357-2477`）：
+
+```c
+  page_avg_rate =
+      static_cast<ulint>(((sum_pages / time_elapsed_sec) + page_avg_rate) / 2);
+
+  /* How much LSN we have generated since last call. */
+  auto lsn_rate =
+      static_cast<lsn_t>((cur_iter_lsn - prev_lsn) / time_elapsed_sec);
+
+  lsn_avg_rate = (lsn_avg_rate + lsn_rate) / 2;
+
+  MONITOR_SET(MONITOR_FLUSH_AVG_PAGE_RATE, page_avg_rate);
+  MONITOR_SET(MONITOR_FLUSH_LSN_AVG_RATE, lsn_avg_rate);
+```
+
+/* 【注】★ `lsn_avg_rate` 就是 `Innodb_redo_log_lsn_avg_rate` 之外的那个内部速率，
+   它进一步用于 `target_lsn = oldest_lsn + lsn_avg_rate * buf_flush_lsn_scan_factor`——
+   即"按当前 redo 生成速度，下一轮大概要刷到哪"。 */
+
+最终合并与上限（`buf0flu.cc:2550-2665`）：
+
+```c
+  ulint pct_for_dirty = get_pct_for_dirty();
+  ulint pct_for_lsn = get_pct_for_lsn(age);
+  ulint pct_total = std::max(pct_for_dirty, pct_for_lsn);
+  ...
+  /* Cap the maximum IO capacity that we are going to use by
+  max_io_capacity. Limit the value to avoid too quick increase */
+  const ulint sum_pages_max = srv_max_io_capacity * 2;
+  ...
+  } else {
+    n_pages = (PCT_IO(pct_total) + page_avg_rate + pages_for_lsn) / 3;
+    if (n_pages > srv_max_io_capacity) {
+      n_pages = srv_max_io_capacity;
+    }
+  }
+```
+
+/* 【注】★ 非 sync 模式的最终量是**三者的算术平均**：
+   `PCT_IO(pct_total)`（按脏页率/redo 水位算出的 io_capacity 百分比）、
+   `page_avg_rate`（历史平均刷页速率）、`pages_for_lsn`（按 LSN 分布实测的页数）。
+   取平均而不是取最大值，是为了**抗抖动**。 */
+
+#### 邻接页刷：`srv_flush_neighbors` 的三档语义
+
+```c
+  if (UT_LIST_GET_LEN(buf_pool->LRU) < BUF_LRU_OLD_MIN_LEN ||
+      srv_flush_neighbors == 0) {
+    /* If there is little space or neighbor flushing is
+    not enabled then just flush the victim. */
+    low = page_id.page_no();
+    high = page_id.page_no() + 1;
+  } else {
+    /* When flushed, dirty blocks are searched in
+    neighborhoods of this size, and flushed along with the
+    original page. */
+
+    page_no_t buf_flush_area;
+
+    buf_flush_area = std::min(buf_pool->read_ahead_area,
+                              static_cast<page_no_t>(buf_pool->curr_size / 16));
+
+    low = (page_id.page_no() / buf_flush_area) * buf_flush_area;
+    high = (page_id.page_no() / buf_flush_area + 1) * buf_flush_area;
+
+    if (srv_flush_neighbors == 1) {
+      /* adjust 'low' and 'high' to limit
+         for contiguous dirty area */
+      if (page_id.page_no() > low) {
+        for (i = page_id.page_no() - 1; i >= low; i--) {
+          if (!buf_flush_check_neighbor(page_id_t(page_id.space(), i),
+                                        flush_type)) {
+            break;
+          }
+          ...
+        low = i + 1;
+      }
+
+      for (i = page_id.page_no() + 1;
+           i < high &&
+           buf_flush_check_neighbor(page_id_t(page_id.space(), i), flush_type);
+           i++) {
+        /* do nothing */
+      }
+      high = i;
+    }
+  }
+```
+
+/* 【注】★ 三档：`0` = 只刷 victim；`1` = 向两侧探测到**第一个不可刷的邻居**为止
+   （只刷连续脏区）；**其他非 0 值** = 刷整个 `[low, high)` 区间。
+   ★ 区间大小 `buf_flush_area = min(read_ahead_area, curr_size/16)`——
+   **不存在** `BUF_FLUSH_N_TO_FLUSH` 这个常量。 */
+
+还有一个细节——LRU 刷时**跳过非 old 页**（`buf0flu.cc:1668-1730`）：
+
+```c
+    /* We avoid flushing 'non-old' blocks in an LRU flush,
+    because the flushed blocks are soon freed */
+
+    if (flush_type != BUF_FLUSH_LRU || i == page_id.page_no() ||
+        buf_page_is_old(bpage)) {
+```
+
+以及入口处的**启发式预检**（提过锁又重锁，`buf0flu.cc:1656-1665`）：
+
+```c
+  /* This is just a heuristic check, perhaps without block mutex latch, so we
+  will repeat the check with block mutexes in buf_flush_try_neighbors. */
+  if (buf_flush_was_ready_for_flush(bpage, flush_type)) {
+    ...
+    /* Try to flush also all the neighbors */
+    *count += buf_flush_try_neighbors(page_id, flush_type, *count, n_to_flush);
+```
+
+#### 三种 flush 模式的调度差异
+
+```c
+static ulint buf_flush_batch(buf_pool_t *buf_pool, buf_flush_t flush_type,
+                             ulint min_n, lsn_t lsn_limit) {
+  ...
+  switch (flush_type) {
+    case BUF_FLUSH_LRU:
+      mutex_enter(&buf_pool->LRU_list_mutex);
+      count = buf_do_LRU_batch(buf_pool, min_n);
+      mutex_exit(&buf_pool->LRU_list_mutex);
+      break;
+    case BUF_FLUSH_LIST:
+      count = buf_do_flush_list_batch(buf_pool, min_n, lsn_limit);
+      break;
+    default:
+      ut_error;
+  }
+  ...
+```
+
+| 模式 | 入口 | 持锁 | 扫描源 | 终止条件 |
+|---|---|---|---|---|
+| `BUF_FLUSH_LRU` | `buf_do_LRU_batch()` → `buf_flush_LRU_list_batch()` | 外层持 `LRU_list_mutex` | LRU 尾部（先试 unzip_LRU） | 扫够 `max` 或 `free_len` 够用 |
+| `BUF_FLUSH_LIST` | `buf_do_flush_list_batch()` | 内部自行 `buf_flush_list_mutex_enter` | flush_list 尾部 | `count < min_n` 且 `oldest_lsn < lsn_limit` |
+| `BUF_FLUSH_SINGLE_PAGE` | `buf_flush_single_page_from_LRU()`（用户线程） | 持 `LRU_list_mutex` | `single_scan_itr` | 找到 1 页即 break |
+
+flush_list 扫描靠 hazard pointer 保住游标（`buf0flu.cc:1873-1936`）：
+
+```c
+  /* In order not to degenerate this scan to O(n*n) we attempt
+  to preserve pointer of previous block in the flush list. To do
+  so we declare it a hazard pointer. Any thread working on the
+  flush list must check the hazard pointer and if it is removing
+  the same block then it must reset it. */
+  for (buf_page_t *bpage = UT_LIST_GET_LAST(buf_pool->flush_list);
+       count < min_n && bpage != nullptr && len > 0 &&
+       bpage->get_oldest_lsn() < lsn_limit;
+       bpage = buf_pool->flush_hp.get(), ++scanned) {
+    buf_page_t *prev;
+
+    ut_a(bpage->is_dirty());
+    ut_ad(bpage->in_flush_list);
+
+    prev = UT_LIST_GET_PREV(list, bpage);
+    buf_pool->flush_hp.set(prev);
+
+    buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LIST, min_n, &count);
+```
+
+#### 之前 0 命中的那批符号，逐个落地
+
+| 符号 | 实况 | 位置 |
+|---|---|---|
+| `buf_flush_dirty_pages` | 存在，但**在 `buf0lru.cc` 不在 buf0flu.cc**，是 `static`（按 tablespace 定向刷脏，配 `Flush_observer`） | `buf0lru.cc:764` |
+| `buf_flush_try_yield` | 存在，**在 `buf0lru.cc`**；`processed >= BUF_LRU_DROP_SEARCH_SIZE` 时放 LRU+flush_list 锁并 `yield`，期间把页 `buf_page_try_pin()` 钉住 | `buf0lru.cc:439` |
+| `buf_flush_stats` | 存在，是**函数不是 struct**；只做一件事 `srv_stats.buf_pool_flushed.add(...)` | `buf0flu.cc:1993` |
+| `buf_flush_get_dirty_pages_count` | 存在（`static`），遍历所有 BP 实例累加 `buf_pool_get_dirty_pages_count` | `buf0flu.cc:3792` |
+| `buf_flush_was_ready_for_flush` | 存在；与 `buf_flush_ready_for_flush` 共享 `buf_flush_ready_for_flush_gen(bpage, type, atomic)`，差别只是 `atomic` | `buf0flu.cc:773` |
+| `buf_flush_page_cleaner_set_priority` | 存在，**仅 `#ifdef UNIV_LINUX`**，靠 `setpriority()` 设 nice 值 | `buf0flu.cc:3077` |
+| `buf_flush_page_cleaner_disabled_loop` | 存在，**仅 `UNIV_DEBUG`**；100 ms 轮询等 `innodb_page_cleaner_disabled_debug` 归零 | `buf0flu.cc:3085` |
+| `buf_flush_page_try` | 存在，**仅 `UNIV_DEBUG \|\| UNIV_IBUF_DEBUG`** | `buf0flu.cc:1411` |
+| `buf_flush_get_desired_flush_rate` | **不存在**（0 命中）→ 见 `Adaptive_flush::page_recommendation` / `get_pct_for_lsn` | — |
+| `buf_flush_adapt_flush_pages` | **不存在**（`buf_flush_adapt*` 前缀全无）→ 前台同步走 `buf_flush_lists()` | `buf0flu.cc:2099` |
+
+`buf_flush_try_yield()` 的完整注释值得看——它解释了"为什么扫描能让步"（`buf0lru.cc:430-484`）：
+
+```c
+/** If we have hogged the resources for too long then release the LRU list and
+flush list mutexes and do a thread yield. Set the current page to "sticky" so
+that it is not relocated during the yield. If I/O is started before sticky BIT
+could be set, we skip yielding. The caller should restart the scan.
+...
+@return true if yielded. */
+```
+
+```c
+    if (!buf_page_try_pin(buf_pool, bpage)) {
+      restart = true;
+      return false;
+    }
+    ...
+    /* Now it is safe to release the LRU list mutex. */
+    buf_flush_list_mutex_exit(buf_pool);
+    mutex_exit(&buf_pool->LRU_list_mutex);
+
+    /* Try and force a context switch. */
+    std::this_thread::yield();
+
+    mutex_enter(&buf_pool->LRU_list_mutex);
+    buf_flush_list_mutex_enter(buf_pool);
+
+    buf_page_unpin(buf_pool, bpage);
+
+    /* Should not have been removed from the flush list during the yield. */
+    ut_ad(bpage->in_flush_list);
+
+    /* The oldest LSN change would mean the page is removed and inserted back.
+    This ABA issue is handled during pinning and should not be the case. */
+    ut_ad(oldest_lsn == bpage->get_oldest_lsn());
+```
+
+/* 【注】★ "pin 住再放锁"是这段的关键：让步期间页不能被搬走，
+   否则回来时游标就废了。注释里那条 `ut_ad(oldest_lsn == ...)` 是在断言
+   没有发生 ABA（页被摘下又插回）。 */
 
 ### 压缩页与内存管理
 

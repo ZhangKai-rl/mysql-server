@@ -32,6 +32,13 @@
 
 InnoDB 内部实现了一套微型解释器（Interpreter Pattern），将 DML 操作（INSERT / UPDATE / DELETE）和内部任务编译成有向图（Query Graph），由虚拟执行线程（que_thr_t）在图上逐节点游走执行。
 
+**定位**：查询图就是 **InnoDB 的执行器（executor）框架**——对标 PostgreSQL 的 Executor Tree（PlanState 树）、Oracle 的 SQL Execution Engine、SQLite 的 VDBE（Virtual Database Engine）。但边界必须分清：
+
+- 它只是 **DML 执行器**（INSERT / UPDATE / DELETE / purge / undo），**SELECT 查询不走查询图**，由 `row_search_mvcc()` 手写状态机执行（见「[SELECT 不走查询图](#select-不走查询图)」）。
+- **SQL 解析与优化不在 InnoDB 内**，由 MySQL Server 层完成。InnoDB 自带的解析器（pars0pars）和优化器（pars0opt）在 1999 年接入 MySQL 后已基本弃用，只剩 `pars_complete_graph_for_exec` 一个函数用来把 handler 层的 DML 请求拼成查询图。
+
+所以准确说法是："查询图 = InnoDB 的 DML 执行器"，而不是"SQL 执行器"。
+
 ### 用途
 
 InnoDB 不直接调用函数完成 DML 操作，而是将操作编译成查询图后统一调度执行。这提供了三个能力：
@@ -1574,6 +1581,8 @@ step 函数的返回值语义：
 - 返回**原 thr**：继续执行
 - 返回 **nullptr**：thr 挂起（锁等待）或完成，`que_run_threads_low` 退出循环
 
+> **本篇剖析的边界**：查询图的职责到"把 node 状态喂给行操作函数"为止。再往下的 `row_upd_clust_step`（row0upd.cc:3044）→ `row_upd_clust_rec`（row0upd.cc:2839）→ `btr_cur_pessimistic_update` / `btr_cur_update_in_place` 这一层（B+树记录更新、行格式重组织、undo/redo 写入）属于行操作与 B+树实现，不在本篇；INSERT 同理，`row_ins_step` → `row_ins_clust_index_entry` 往下见行/索引篇。判断"sql 层如何驱动执行器"看本篇，"执行器如何改物理记录"看行/B+树篇。
+
 #### 调用链示例
 
 以 `UPDATE t1 SET x=1 WHERE id=5` 为例：
@@ -1813,6 +1822,41 @@ trx_commit_in_memory()                              // trx0trx.cc
                       └─ LOCK_TABLE:
                           lock_table_dequeue(lock)
 ```
+
+#### 乐观 latching：try_relatch_trx_and_shard_and_do
+
+放锁链路里最关键的一环，也是 8.0 相对旧版的核心优化。问题在于锁顺序矛盾：遍历 `trx->lock.trx_locks` 需要持 `trx->mutex`，而操作单个 lock 需要持它所在 shard 的 lock_sys latch，但 **latching order 要求 lock_sys latch 先于 trx->mutex**（两者顺序相反）。`try_relatch_trx_and_shard_and_do()`（`lock0lock.cc:4172`）用**乐观重锁 + 版本号校验**解决这个鸡生蛋问题：
+
+```cpp
+template <typename F>
+static bool try_relatch_trx_and_shard_and_do(const lock_t *lock, F &&f) {
+  ut_ad(locksys::owns_shared_global_latch());
+  const trx_t *trx = lock->trx;
+  ut_ad(trx_mutex_own(trx));            // 调用前持 trx->mutex
+
+  // 记录当前 trx_locks 版本号（乐观并发的"校验戳"）
+  const auto expected_version = trx->lock.trx_locks_version;
+
+  // latch_peeked_shard_and_do 内部：放 trx->mutex → 加 shard latch
+  //                                 → 重加 trx->mutex
+  return latch_peeked_shard_and_do(lock, [&]() {
+    ut_ad(trx_mutex_own(trx));
+    // 关键：验证重锁期间 trx_locks 没被改
+    if (expected_version != trx->lock.trx_locks_version) {
+      /* 有人在我们重锁期间改了列表 → lock 可能已被释放、或改属其他事务
+       * （AUTOINC lock）。操作它不安全，返回 false 让调用者重试 */
+      return false;
+    }
+    std::forward<F>(f)();               // 版本号未变，安全执行出队
+    ut_ad(trx_mutex_own(trx));
+    return true;
+  });
+}
+```
+
+**为什么不直接用全局 X latch**：最朴素做法是拿 `lock_sys` 全局 X latch（同时阻止 trx_locks 被改），但 8.0 源码注释明确说这会让 TPS 下降 3%~11%（sysbench `{pareto,uniform}-2S-{128,1024}-usrs` 测试）。乐观重锁把串行化范围从"整个 lock_sys"缩到"单个 shard"，代价是版本号变了要重试——`try_release_all_locks` 的外层 `while` 循环（`lock0lock.cc:6227`）就是重试点。
+
+**`trx_locks_version` 何时递增**：任何修改 `trx->lock.trx_locks` 的操作都会 ++——B+树页合并/分裂导致的锁迁移、隐式锁转显式锁（implicit-to-explicit conversion）、AUTOINC lock 改属。它是乐观并发正确性的唯一依据。
 
 #### 授权等待者
 

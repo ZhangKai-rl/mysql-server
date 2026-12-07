@@ -134,6 +134,420 @@ class Sql_cmd_show_table_base  : ...   // SHOW COLUMNS 与 SHOW KEYS 的公共�
 
 ---
 
+### 分派点：SHOW 与 SELECT 同组，统一走命令对象
+
+★ `execute_show_*()` **不存在**（`sql/` 下 grep 0 命中）。真实分派在 `mysql_execute_command()`：所有 `SQLCOM_SHOW_*` 与 `SQLCOM_SELECT` **并列在同一 case 组**，统一 `lex->m_sql_cmd->execute(thd)`（`sql/sql_parse.cc:4664-4727`）：
+
+```cpp
+    case SQLCOM_SELECT:
+    case SQLCOM_DO:
+    case SQLCOM_CALL:
+...
+    case SQLCOM_SHOW_BINLOG_EVENTS:
+    case SQLCOM_SHOW_BINLOGS:
+    case SQLCOM_SHOW_CHARSETS:
+    case SQLCOM_SHOW_COLLATIONS:
+    case SQLCOM_SHOW_CREATE_DB:
+    case SQLCOM_SHOW_CREATE_EVENT:
+    case SQLCOM_SHOW_CREATE_FUNC:
+    case SQLCOM_SHOW_CREATE_PROC:
+    case SQLCOM_SHOW_CREATE:
+    case SQLCOM_SHOW_CREATE_TRIGGER:
+    // case SQLCOM_SHOW_CREATE_USER:
+    case SQLCOM_SHOW_DATABASES:
+    case SQLCOM_SHOW_ENGINE_LOGS:
+    case SQLCOM_SHOW_ENGINE_MUTEX:
+    case SQLCOM_SHOW_ENGINE_STATUS:
+    case SQLCOM_SHOW_ERRORS:
+    case SQLCOM_SHOW_EVENTS:
+    case SQLCOM_SHOW_FIELDS:
+    case SQLCOM_SHOW_FUNC_CODE:
+    case SQLCOM_SHOW_GRANTS:
+    case SQLCOM_SHOW_KEYS:
+    case SQLCOM_SHOW_MASTER_STAT:
+    case SQLCOM_SHOW_OPEN_TABLES:
+    case SQLCOM_SHOW_PLUGINS:
+    case SQLCOM_SHOW_PRIVILEGES:
+    case SQLCOM_SHOW_PROC_CODE:
+    case SQLCOM_SHOW_PROCESSLIST:
+    case SQLCOM_SHOW_PROFILE:
+    case SQLCOM_SHOW_PROFILES:
+    case SQLCOM_SHOW_RELAYLOG_EVENTS:
+    case SQLCOM_SHOW_SLAVE_HOSTS:
+    case SQLCOM_SHOW_SLAVE_STAT:
+    case SQLCOM_SHOW_STATUS:
+    case SQLCOM_SHOW_STORAGE_ENGINES:
+    case SQLCOM_SHOW_TABLE_STATUS:
+    case SQLCOM_SHOW_TABLES:
+    case SQLCOM_SHOW_TRIGGERS:
+    case SQLCOM_SHOW_STATUS_PROC:
+    case SQLCOM_SHOW_STATUS_FUNC:
+    case SQLCOM_SHOW_VARIABLES:
+    case SQLCOM_SHOW_WARNS:
+...
+    case SQLCOM_DROP_SRS: {
+      assert(lex->m_sql_cmd != nullptr);
+
+      res = lex->m_sql_cmd->execute(thd);
+
+      break;
+    }
+```
+
+/* 【注】★ 注意 `SQLCOM_SHOW_SLAVE_STAT` / `SQLCOM_SHOW_SLAVE_HOSTS` **仍在枚举里**——
+   说明 `SHOW SLAVE STATUS` 在 8.0.39 仍可解析（`SHOW REPLICA STATUS` 只是别名），
+   并没有被移除。真正被移除的是 `SQLCOM_SHOW_CREATE_USER`（已注释掉，单独在 `:4266` 处理）。 */
+
+### 命令对象体系（`sql/sql_show.h:157-231`）
+
+```cpp
+/**
+  Sql_cmd_show represents the SHOW statements that are implemented
+  as SELECT statements internally.
+  Normally, preparation and execution is the same as for regular SELECT
+  statements.
+*/
+class Sql_cmd_show : public Sql_cmd_select {
+ public:
+  Sql_cmd_show(enum_sql_command sql_command)
+      : Sql_cmd_select(nullptr), m_sql_command(sql_command) {}
+  enum_sql_command sql_command_code() const override { return m_sql_command; }
+  virtual bool check_parameters(THD *) { return false; }
+  /// Generally, the SHOW commands do not distinguish precheck and regular check
+  bool precheck(THD *thd) override { return check_privileges(thd); }
+  bool check_privileges(THD *) override;
+  bool execute(THD *thd) override;
+
+ protected:
+  enum_sql_command m_sql_command;
+};
+
+/**
+  Common base class: Represents commands that are not represented by
+  a plan that is equivalent to a SELECT statement.
+
+  This class has a common execution framework with an execute() function
+  that calls check_privileges() and execute_inner().
+*/
+class Sql_cmd_show_noplan : public Sql_cmd_show {
+ protected:
+  Sql_cmd_show_noplan(enum_sql_command sql_command)
+      : Sql_cmd_show(sql_command) {}
+  bool execute(THD *thd) override {
+    lex = thd->lex;
+    if (check_privileges(thd)) return true;
+    if (execute_inner(thd)) return true;
+    return false;
+  }
+};
+```
+
+基类执行体（`sql/sql_show.cc:202-215`）——**"改写成 SELECT"后权限就由 `check_table_access` 兜住**：
+
+```cpp
+bool Sql_cmd_show::check_privileges(THD *thd) {
+  // If SHOW command is represented by a plan, ensure user has privileges:
+  if (lex->query_tables == nullptr) return false;
+  return check_table_access(thd, SELECT_ACL, lex->query_tables, false, UINT_MAX,
+                            false);
+}
+
+bool Sql_cmd_show::execute(THD *thd) {
+  lex = thd->lex;
+  if (check_parameters(thd)) {
+    return true;
+  }
+  return Sql_cmd_select::execute(thd);
+}
+```
+
+/* 【注】★ 这条继承关系解释了"两条路径"的本质区别：
+   走 `Sql_cmd_show`（有 plan）的，**权限检查被降级成对所改写表的 SELECT 权限**——
+   不用再逐命令写权限逻辑；走 `Sql_cmd_show_noplan` 的（如 `SHOW ENGINE STATUS`、
+   `SHOW CREATE TABLE`）必须自己实现 `check_privileges()` + `execute_inner()`。 */
+
+### 路径 A：改写成 PFS 表（SHOW STATUS / VARIABLES / PROCESSLIST）
+
+`sql/sql_show_status.cc:41-86` 的文件头注释就是改写的完整说明：
+
+```cpp
+/**
+  Build a replacement query for SHOW STATUS.
+  When the parser accepts the following syntax:
+
+  <code>
+    SHOW GLOBAL STATUS
+  </code>
+
+  the parsed tree built for this query is in fact:
+
+  <code>
+    SELECT * FROM
+             (SELECT VARIABLE_NAME as Variable_name, VARIABLE_VALUE as Value
+              FROM performance_schema.global_status) global_status
+  </code>
+
+  Likewise, the query:
+
+  <code>
+    SHOW GLOBAL STATUS LIKE "<value>"
+  </code>
+
+  is built as:
+
+  <code>
+    SELECT * FROM
+             (SELECT VARIABLE_NAME as Variable_name, VARIABLE_VALUE as Value
+              FROM performance_schema.global_status) global_status
+              WHERE Variable_name LIKE "<value>"
+  </code>
+  ...
+*/
+```
+
+关键那一行（`sql_show_status.cc:258-269`）——**临时切成 SELECT 再切回来**：
+
+```cpp
+  LEX *lex = thd->lex;
+  Query_block *current_query_block = lex->current_query_block();
+  Parse_context pc(thd, current_query_block);
+  if (thd->is_error()) return nullptr;
+
+  lex->sql_command = SQLCOM_SELECT;
+  if (query_expression2->contextualize(&pc)) return nullptr;
+  if (pc.finalize_query_expression()) return nullptr;
+  /* contextualize sets to COM_SELECT */
+  lex->sql_command = command;
+
+  return current_query_block;
+}
+```
+
+四个入口与四个表名（`sql_show_status.cc:272-303`）：
+
+```cpp
+Query_block *build_show_session_status(const POS &pos, THD *thd,
+                                       const String *wild, Item *where_cond) {
+  static const LEX_CSTRING table_name = {STRING_WITH_LEN("session_status")};
+
+  return build_query(pos, thd, SQLCOM_SHOW_STATUS, table_name, wild,
+                     where_cond);
+}
+
+Query_block *build_show_global_status(const POS &pos, THD *thd,
+                                      const String *wild, Item *where_cond) {
+  static const LEX_CSTRING table_name = {STRING_WITH_LEN("global_status")};
+
+  return build_query(pos, thd, SQLCOM_SHOW_STATUS, table_name, wild,
+                     where_cond);
+}
+
+Query_block *build_show_session_variables(const POS &pos, THD *thd,
+                                          const String *wild,
+                                          Item *where_cond) {
+  static const LEX_CSTRING table_name = {STRING_WITH_LEN("session_variables")};
+
+  return build_query(pos, thd, SQLCOM_SHOW_VARIABLES, table_name, wild,
+                     where_cond);
+}
+
+Query_block *build_show_global_variables(const POS &pos, THD *thd,
+                                         const String *wild,
+                                         Item *where_cond) {
+  static const LEX_CSTRING table_name = {STRING_WITH_LEN("global_variables")};
+
+  return build_query(pos, thd, SQLCOM_SHOW_VARIABLES, table_name, wild,
+                     where_cond);
+}
+```
+
+`SHOW PROCESSLIST` 的双实现（PFS 优先，否则回落 legacy，`sql/sql_show.cc:584-602`）：
+
+```cpp
+bool Sql_cmd_show_processlist::execute_inner(THD *thd) {
+  /*
+    If the Performance Schema is configured to support SHOW PROCESSLIST,
+    then execute a query on performance_schema.processlist. Otherwise,
+    fall back to the legacy method.
+  */
+  if (use_pfs()) {
+    DEBUG_SYNC(thd, "pfs_show_processlist_performance_schema");
+    return Sql_cmd_show::execute_inner(thd);
+  } else {
+    DEBUG_SYNC(thd, "pfs_show_processlist_legacy");
+    mysqld_list_processes(thd,
+                          thd->security_context()->check_access(PROCESS_ACL)
+                              ? NullS
+                              : thd->security_context()->priv_user().str,
+                          m_verbose, true);
+    return false;
+  }
+}
+```
+
+/* 【注】★ 那个三目运算很有意思：**没有 PROCESS 权限时只能看到自己的连接**——
+   过滤条件就是把自己的 `priv_user` 传下去。这是"降级可见"而不是"报错"。 */
+
+子查询形态（`sql/sql_show_processlist.cc:196-200`）：
+
+```cpp
+  /* Form subquery
+     SELECT ID Id, USER User, HOST Host, DB db, COMMAND Command,
+            TIME Time STATE state, LEFT(INFO, <info_len>) Info
+     FROM performance_schema.processlist
+  */
+```
+
+```cpp
+bool build_processlist_query(const POS &pos, THD *thd, bool verbose) {
+  LEX_STRING info_len;
+  /*
+    Default Info field length is 100. Verbose field length is limited to the
+    size of the INFO columns in the Performance Schema.
+  */
+  assert(PROCESS_LIST_WIDTH == 100);
+  if (verbose) {
+    if (lex_string_strmake(thd->mem_root, &info_len, "1024", 4)) return true;
+  } else {
+    if (lex_string_strmake(thd->mem_root, &info_len, "100", 3)) return true;
+  }
+```
+
+/* 【注】★ `SHOW FULL PROCESSLIST` 与 `SHOW PROCESSLIST` 的**唯一**差别就是
+   `LEFT(INFO, 1024)` vs `LEFT(INFO, 100)`——verbose 只影响这一列截断长度。 */
+
+### 路径 B：改写成 DD / I_S system view
+
+工具类 `Select_lex_builder`（`sql/dd/info_schema/show_query_builder.cc`）。以 `SHOW CHARSETS` 为例（`sql/dd/info_schema/show.cc:44-139`）：
+
+```cpp
+//  Build a substitute query for SHOW CHARSETS.
+
+Query_block *build_show_character_set_query(const POS &pos, THD *thd,
+                                            const String *wild,
+                                            Item *where_cond) {
+  static const LEX_CSTRING system_view_name = {
+      STRING_WITH_LEN("CHARACTER_SETS")};
+```
+
+```cpp
+  /*
+     Build sub query.
+
+     ...
+     SELECT
+       CHARACTER_SET_NAME as Charset,
+       DESCRIPTION as Description,
+       DEFAULT_COLLATE_NAME as `Default collation`,
+       MAXLEN as `Maxlen`
+     ...
+  */
+  Select_lex_builder sub_query(&pos, thd);
+```
+
+```cpp
+  // ... FROM information_schema.<table_name> ...
+  if (sub_query.add_from_item(INFORMATION_SCHEMA_NAME, system_view_name))
+    return nullptr;
+
+  /*
+    Build the top level query
+  */
+
+  Select_lex_builder top_query(&pos, thd);
+
+  // SELECT * FROM <sub_query> ...
+  if (top_query.add_star_select_item() ||
+      top_query.add_from_item(
+          sub_query.prepare_derived_table(system_view_name)))
+    return nullptr;
+```
+
+9 个 builder（`sql/dd/info_schema/show.cc`）：`build_show_character_set_query`(46)、`build_show_collation_query`(161)、`build_show_databases_query`(304)、`build_show_tables_query`(497)、`build_show_columns_query`(615)、`build_show_keys_query`(758)、`build_show_triggers_query`(922)、`build_show_procedures_query`(1071)、`build_show_events_query`(1185)。
+
+★ **`SHOW INDEX` 走的是 DD system view `SHOW_STATISTICS`**（不是 `STATISTICS`）：
+
+```cpp
+// Build a substitute query for SHOW INDEX|KEYS|INDEXES
+
+Query_block *build_show_keys_query(const POS &pos, THD *thd,
+                                   Table_ident *table_ident, Item *where_cond) {
+  LEX_CSTRING system_view_name = {STRING_WITH_LEN("SHOW_STATISTICS")};
+```
+
+**临时表不走 system view**（`sql/parse_tree_nodes.cc:2365-2407`）——这是一个容易漏的分支：
+
+```cpp
+  TABLE *show_table = find_temporary_table(thd, tbl);
+  *temporary = show_table != nullptr;
+
+  // If its a temporary table then use schema_table implementation,
+  // otherwise read I_S system view:
+  if (*temporary) {
+    Query_block *query_block = lex->current_query_block();
+...
+    enum enum_schema_tables schema_table = m_sql_command == SQLCOM_SHOW_FIELDS
+                                               ? SCH_TMP_TABLE_COLUMNS
+                                               : SCH_TMP_TABLE_KEYS;
+    if (make_schema_query_block(thd, query_block, schema_table)) return true;
+
+    Table_ref *table_list = query_block->get_table_list();
+    table_list->schema_query_block = schema_query_block;
+    table_list->schema_table_reformed = true;
+  } else {
+    Query_block *sel = nullptr;
+    switch (m_sql_command) {
+      case SQLCOM_SHOW_FIELDS:
+        sel = dd::info_schema::build_show_columns_query(
+            m_pos, thd, m_table_ident, lex->wild, m_where);
+        break;
+      case SQLCOM_SHOW_KEYS:
+        sel = dd::info_schema::build_show_keys_query(m_pos, thd, m_table_ident,
+                                                     m_where);
+        break;
+...
+    }
+
+    if (sel == nullptr) return true;
+
+    Table_ref *table_list = sel->get_table_list();
+    table_list->schema_query_block = schema_query_block;
+  }
+```
+
+/* 【注】★ 因为**临时表在 DD 里没有记录**，所以 `SHOW COLUMNS/KEYS` 必须分两路：
+   临时表走老式 I_S 插件表（`SCH_TMP_TABLE_COLUMNS/KEYS`），普通表走 system view。
+   这是"路径 B"唯一的例外。 */
+
+路径 B 的另一形态（老式 I_S 插件表，`sql/sql_show.cc:4814-4855`）：
+
+```cpp
+/**
+  Generate select from information_schema table
+
+  @param thd                  thread handler
+  @param sel                  pointer to Query_block
+  @param schema_table_idx     index of 'schema_tables' element
+
+  @return true on error, false otherwise
+*/
+
+bool make_schema_query_block(THD *thd, Query_block *sel,
+                             enum enum_schema_tables schema_table_idx) {
+  ST_SCHEMA_TABLE *schema_table = get_schema_table(schema_table_idx);
+...
+  lex_string_strmake(thd->mem_root, &db, INFORMATION_SCHEMA_NAME.str,
+                     INFORMATION_SCHEMA_NAME.length);
+  lex_string_strmake(thd->mem_root, &table, schema_table->table_name,
+                     strlen(schema_table->table_name));
+...
+  Table_ref *const schema_tlist = sel->add_table_to_list(
+      thd,
+      new (thd->mem_root) Table_ident(thd->get_protocol(), to_lex_cstring(db),
+                                      to_lex_cstring(table), false),
+      nullptr, 0, TL_READ, MDL_SHARED_READ);
+```
+
 ## 三、权限模型
 
 **没有单一统一检查点**，是两级：
@@ -165,6 +579,158 @@ bool Sql_cmd_show::check_privileges(THD *thd) {
 | `SHOW EVENTS` | 源码注释明确 I_S/P_S 上不强制 ACL（返回空列表而非拒绝） |
 
 ---
+
+### 代表性检查原文（均在 `sql/sql_show.cc`）
+
+带 schema 的（TABLES / TABLE STATUS / TRIGGERS / EVENTS，`:234-261`）：
+
+```cpp
+bool Sql_cmd_show_schema_base::check_privileges(THD *thd) {
+  Table_ref *const tables = thd->lex->query_tables;
+
+  if (check_table_access(thd, SELECT_ACL, tables, false, UINT_MAX, false))
+    return true;
+
+  const char *dst_db_name = thd->lex->query_block->db;
+  assert(dst_db_name != nullptr);
+
+  // Get user's global and db-level privileges.
+  Access_bitmask global_db_privs;
+  if (check_access(thd, SELECT_ACL, dst_db_name, &global_db_privs, nullptr,
+                   false, false))
+    return true;
+
+  // Now check, if user has access on global level or to any of database/
+  // table/column/routine.
+  if (!(global_db_privs & DB_OP_ACLS) && check_grant_db(thd, dst_db_name)) {
+    my_error(ER_DBACCESS_DENIED_ERROR, MYF(0),
+             thd->security_context()->priv_user().str,
+             thd->security_context()->priv_host().str, dst_db_name);
+    return true;
+  }
+  if (set_metadata_lock(thd)) {
+    return true;
+  }
+  return false;
+}
+```
+
+`SHOW COLUMNS` / `SHOW KEYS`（含"为什么"注释，`:280-303`）：
+
+```cpp
+bool Sql_cmd_show_table_base::check_privileges(THD *thd) {
+  Table_ref *const table = thd->lex->query_tables;
+
+  if (check_table_access(thd, SELECT_ACL, table, false, UINT_MAX, false))
+    return true;
+
+  Table_ref *dst_table = table->schema_query_block->get_table_list();
+  assert(dst_table != nullptr);
+
+  if (m_temporary) return false;
+
+  if (check_access(thd, SELECT_ACL, dst_table->db, &dst_table->grant.privilege,
+                   &dst_table->grant.m_internal, false, false))
+    return true; /* Access denied */
+
+  /*
+    Check_grant will grant access if there is any column privileges on
+    all of the tables thanks to the fourth parameter (bool show_table).
+  */
+  if (check_grant(thd, SELECT_ACL, dst_table, true, UINT_MAX, false))
+    return true; /* Access denied */
+
+  return false;
+}
+```
+
+/* 【注】★ 两处值得记：① `if (m_temporary) return false;` ——**临时表直接放行**，
+   因为它只对自己可见；② `check_grant(..., show_table=true)` 的注释说明
+   "只要有**任一列**权限就算通过"——这是 SHOW 类命令特有的宽松判据。 */
+
+binlog 两条（`:305-307`、`:313-315`）：
+
+```cpp
+bool Sql_cmd_show_binlog_events::check_privileges(THD *thd) {
+  return check_global_access(thd, REPL_SLAVE_ACL);
+}
+```
+
+```cpp
+bool Sql_cmd_show_binlogs::check_privileges(THD *thd) {
+  return check_global_access(thd, SUPER_ACL | REPL_CLIENT_ACL);
+}
+```
+
+`SHOW DATABASES`（**只在 `--skip-show-database` 时才要权限**，`:448-456`）：
+
+```cpp
+bool Sql_cmd_show_databases::check_privileges(THD *thd) {
+  Table_ref *const table = thd->lex->query_tables;
+
+  if (check_table_access(thd, SELECT_ACL, table, false, UINT_MAX, false))
+    return true;
+
+  return (specialflag & SPECIAL_SKIP_SHOW_DB) &&
+         check_global_access(thd, SHOW_DB_ACL);
+}
+```
+
+`SHOW ENGINE {LOGS|MUTEX|STATUS}`（`:458-480`）：
+
+```cpp
+bool Sql_cmd_show_engine_logs::check_privileges(THD *thd) {
+  return check_access(thd, FILE_ACL, any_db, nullptr, nullptr, false, false);
+}
+...
+bool Sql_cmd_show_engine_mutex::check_privileges(THD *thd) {
+  return check_global_access(thd, PROCESS_ACL);
+}
+...
+bool Sql_cmd_show_engine_status::check_privileges(THD *thd) {
+  return check_global_access(thd, PROCESS_ACL);
+}
+```
+
+/* 【注】★ 三个子命令权限**各不相同**：`LOGS` 要 `FILE`，
+   `MUTEX` / `STATUS` 要 `PROCESS`。所以 `SHOW ENGINE INNODB STATUS`
+   需要的是 **PROCESS**，不是很多人以为的 SUPER。 */
+
+`SHOW EVENTS`（`:482-507`）——这段注释是全篇对"权限粒度"最有价值的论述：
+
+```cpp
+bool Sql_cmd_show_events::check_privileges(THD *thd) {
+  const char *db = thd->lex->query_block->db;
+  assert(db != nullptr);
+  /*
+    Nobody has EVENT_ACL for I_S and P_S,
+    even with a GRANT ALL to *.*,
+    because these schemas have additional ACL restrictions:
+    see ACL_internal_schema_registry.
+
+    Yet there are no events in I_S and P_S to hide either,
+    so this check voluntarily does not enforce ACL for
+    SHOW EVENTS in I_S or P_S,
+    to return an empty list instead of an access denied error.
+
+    This is more user friendly, in particular for tools.
+
+    EVENT_ACL is not fine grained enough to differentiate:
+    - creating / updating / deleting events
+    - viewing existing events
+  */
+  if (!is_infoschema_db(db) && !is_perfschema_db(db) &&
+      check_access(thd, EVENT_ACL, db, nullptr, nullptr, false, false))
+    return true;
+
+  return Sql_cmd_show_schema_base::check_privileges(thd);
+```
+
+/* 【注】★ 三个可复用的判断：
+   ① I_S / P_S 有**额外的内部 ACL 限制**（`ACL_internal_schema_registry`），
+   就算 `GRANT ALL ON *.*` 也拿不到 EVENT_ACL；
+   ② 所以这里**故意不强制**，返回空列表而不是报错——"对工具更友好"；
+   ③ 承认 `EVENT_ACL` **粒度不够**（无法区分"创建/修改/删除"与"查看"）。 */
 
 ## 四、★ `SHOW ENGINE INNODB STATUS`
 
@@ -580,6 +1146,517 @@ LRU len: , unzip_LRU len: / I/O sum[..]:cur[..], unzip sum[..]:cur[..]
 
 ---
 
+### SQL 层入口：真名是 `execute_inner`
+
+★ `execute()` **不存在**；`Sql_cmd_show_engine_status` 继承 `Sql_cmd_show_noplan`，实现 `check_privileges()` + `execute_inner()`（`sql/sql_show.cc:466-480`）：
+
+```cpp
+bool Sql_cmd_show_engine_mutex::check_privileges(THD *thd) {
+  return check_global_access(thd, PROCESS_ACL);
+}
+
+bool Sql_cmd_show_engine_mutex::execute_inner(THD *thd) {
+  return ha_show_status(thd, lex->create_info->db_type, HA_ENGINE_MUTEX);
+}
+
+bool Sql_cmd_show_engine_status::check_privileges(THD *thd) {
+  return check_global_access(thd, PROCESS_ACL);
+}
+
+bool Sql_cmd_show_engine_status::execute_inner(THD *thd) {
+  return ha_show_status(thd, lex->create_info->db_type, HA_ENGINE_STATUS);
+}
+```
+
+`ha_show_status()` 如何派发到 handlerton（`sql/handler.cc:7656-7702`）——**它先发三列元数据，再让引擎自己 `stat_print`**：
+
+```cpp
+static bool stat_print(THD *thd, const char *type, size_t type_len,
+                       const char *file, size_t file_len, const char *status,
+                       size_t status_len) {
+  Protocol *protocol = thd->get_protocol();
+  protocol->start_row();
+  protocol->store_string(type, type_len, system_charset_info);
+  protocol->store_string(file, file_len, system_charset_info);
+  protocol->store_string(status, status_len, system_charset_info);
+  if (protocol->end_row()) return true;
+  return false;
+}
+
+static bool showstat_handlerton(THD *thd, plugin_ref plugin, void *arg) {
+  enum ha_stat_type stat = *(enum ha_stat_type *)arg;
+  handlerton *hton = plugin_data<handlerton *>(plugin);
+  if (hton->state == SHOW_OPTION_YES && hton->show_status &&
+      hton->show_status(hton, thd, stat_print, stat))
+    return true;
+  return false;
+}
+
+bool ha_show_status(THD *thd, handlerton *db_type, enum ha_stat_type stat) {
+  mem_root_deque<Item *> field_list(thd->mem_root);
+  field_list.push_back(new Item_empty_string("Type", 10));
+  field_list.push_back(new Item_empty_string("Name", FN_REFLEN));
+  field_list.push_back(new Item_empty_string("Status", 10));
+
+  if (thd->send_result_metadata(field_list,
+                                Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF))
+    return true;
+
+  bool result;
+  if (db_type == nullptr) {
+    result = plugin_foreach(thd, showstat_handlerton,
+                            MYSQL_STORAGE_ENGINE_PLUGIN, &stat);
+  } else {
+    if (db_type->state != SHOW_OPTION_YES) {
+      const LEX_CSTRING *name = &se_plugin_array[db_type->slot]->name;
+      result = stat_print(thd, name->str, name->length, "", 0, "DISABLED", 8)
+                   ? true
+                   : false;
+    } else {
+      DBUG_EXECUTE_IF("simulate_show_status_failure",
+                      DBUG_SET("+d,simulate_net_write_failure"););
+      result = db_type->show_status &&
+                       db_type->show_status(db_type, thd, stat_print, stat)
+```
+
+/* 【注】★ 这解释了 `SHOW ENGINE INNODB STATUS` 的结果集形状——
+   固定三列 `Type / Name / Status`，**整个 monitor 输出是 `Status` 一列里的一个大文本**。
+   这也是它没法被 WHERE 过滤、只能整体取回的原因。 */
+
+### InnoDB 侧：`innodb_show_status()` 完整原文（`ha_innodb.cc:18934-19031`）
+
+★ handlerton 上挂的是 `innobase_show_status`（`ha_innodb.cc:5168`），由它按 `stat_type` **二次派发**：
+
+```cpp
+static bool innobase_show_status(handlerton *hton, THD *thd,
+                                 stat_print_fn *stat_print,
+                                 enum ha_stat_type stat_type) {
+  assert(hton == innodb_hton_ptr);
+
+  switch (stat_type) {
+    case HA_ENGINE_STATUS:
+      /* Non-zero return value means there was an error. */
+      return (innodb_show_status(hton, thd, stat_print) != 0);
+
+    case HA_ENGINE_MUTEX:
+      return (innodb_show_latch_status(hton, thd, stat_print) != 0);
+
+    case HA_ENGINE_LOGS:
+      /* Not handled */
+      break;
+  }
+
+  /* Success */
+  return (false);
+}
+```
+
+```cpp
+/** Implements the SHOW ENGINE INNODB STATUS command. Sends the output of the
+InnoDB Monitor to the client.
+@return 0 on success */
+static int innodb_show_status(handlerton *hton, THD *thd,
+                              stat_print_fn *stat_print) {
+  static const char truncated_msg[] = "... truncated...\n";
+  const long MAX_STATUS_SIZE = 1048576;
+  ulint trx_list_start = ULINT_UNDEFINED;
+  ulint trx_list_end = ULINT_UNDEFINED;
+  bool ret_val;
+
+  DBUG_TRACE;
+  assert(hton == innodb_hton_ptr);
+
+  /* We don't create the temp files or associated
+  mutexes in read-only-mode */
+
+  if (srv_read_only_mode) {
+    return 0;
+  }
+
+  trx_t *trx = check_trx_exists(thd);
+
+  innobase_srv_conc_force_exit_innodb(trx);
+
+  TrxInInnoDB trx_in_innodb(trx);
+
+  /* We let the InnoDB Monitor to output at most MAX_STATUS_SIZE
+  bytes of text. */
+
+  char *str;
+  ssize_t flen;
+
+  mutex_enter(&srv_monitor_file_mutex);
+  rewind(srv_monitor_file);
+
+  srv_printf_innodb_monitor(srv_monitor_file, false, &trx_list_start,
+                            &trx_list_end);
+
+  os_file_set_eof(srv_monitor_file);
+
+  if ((flen = ftell(srv_monitor_file)) < 0) {
+    flen = 0;
+  }
+
+  ssize_t usable_len;
+
+  if (flen > MAX_STATUS_SIZE) {
+    usable_len = MAX_STATUS_SIZE;
+    srv_truncated_status_writes++;
+  } else {
+    usable_len = flen;
+  }
+  ...
+```
+
+/* 【注】★ 四个常被误传的点，这里一次说清：
+   ① **输出不是直接写给客户端**——先 `rewind` 临时文件 `srv_monitor_file`、
+   打印进去、`ftell` 取长度、再 `fread` 回读、最后一行发出；
+   ② `MAX_STATUS_SIZE = 1048576`（1 MiB）是**函数内局部常量**，
+   **不存在** `SRV_MAX_MONITOR_LEN`（全仓 0 命中）；
+   ③ 唯一的早退是 `srv_read_only_mode`——**`innodb_status_output` / `innodb_status_output_locks`
+   两个开关在这里完全不参与**，SHOW 是无条件全量输出（那两个开关只控制后台周期输出到 error log）；
+   ④ `nowait` 传的是 **false**，见下节代价。 */
+
+### 截断：三档策略
+
+```cpp
+  if (flen < MAX_STATUS_SIZE) {
+    /* Display the entire output. */
+    flen = fread(str, 1, flen, srv_monitor_file);
+  } else if (trx_list_end < (ulint)flen && trx_list_start < trx_list_end &&
+             trx_list_start + (flen - trx_list_end) <
+                 MAX_STATUS_SIZE - sizeof truncated_msg - 1) {
+    /* Omit the beginning of the list of active transactions. */
+    ssize_t len = fread(str, 1, trx_list_start, srv_monitor_file);
+
+    memcpy(str + len, truncated_msg, sizeof truncated_msg - 1);
+    len += sizeof truncated_msg - 1;
+    usable_len = (MAX_STATUS_SIZE - 1) - len;
+    fseek(srv_monitor_file, static_cast<long>(flen - usable_len), SEEK_SET);
+    len += fread(str + len, 1, usable_len, srv_monitor_file);
+    flen = len;
+  } else {
+    /* Omit the end of the output. */
+    flen = fread(str, 1, MAX_STATUS_SIZE - 1, srv_monitor_file);
+  }
+```
+
+/* 【注】★ 中间那一档是**有倾向性的取舍**：如果"砍掉活动事务列表的开头"能塞进 1 MiB，
+   就优先**保留输出尾部**（含 ROW OPERATIONS / BUFFER POOL 等汇总段），
+   中间插一个 `"... truncated...\n"` 标记。只有在砍开头也不够时才砍尾部。
+   ★ 截断**不抛 warning**，只递增 `srv_truncated_status_writes`
+   （对外暴露为 `Innodb_truncated_status_writes`）。 */
+
+### `srv_printf_innodb_monitor()` 的段序（`srv0srv.cc:1353-1574`，节选关键段）
+
+```cpp
+  mutex_enter(&srv_innodb_monitor_mutex);
+  ...
+  /* We add 0.001 seconds to time_elapsed to prevent division
+  by zero if two users happen to call SHOW ENGINE INNODB STATUS at the
+  same time */
+
+  const auto time_elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                                current_time - srv_monitor_stats_refreshed_at)
+                                .count() +
+                            0.001;
+
+  srv_monitor_stats_refreshed_at = current_time;
+
+  fputs("\n=====================================\n", file);
+
+  ut_print_timestamp(file);
+  fprintf(file,
+          " INNODB MONITOR OUTPUT\n"
+          "=====================================\n"
+          "Per second averages calculated from the last %lu seconds\n",
+          (ulong)time_elapsed);
+
+  fputs(
+      "-----------------\n"
+      "BACKGROUND THREAD\n"
+      "-----------------\n",
+      file);
+  srv_print_master_thread_info(file);
+
+  fputs(
+      "----------\n"
+      "SEMAPHORES\n"
+      "----------\n",
+      file);
+
+  sync_print(file);
+
+  /* Conceptually, srv_innodb_monitor_mutex has a very high latching
+  order level in sync0sync.h, while dict_foreign_err_mutex has a very
+  low level 135. Therefore we can reserve the latter mutex here without
+  a danger of a deadlock of threads. */
+
+  mutex_enter(&dict_foreign_err_mutex);
+
+  if (!srv_read_only_mode && ftell(dict_foreign_err_file) != 0L) {
+    fputs(
+        "------------------------\n"
+        "LATEST FOREIGN KEY ERROR\n"
+        "------------------------\n",
+        file);
+    ut_copy_file(file, dict_foreign_err_file);
+  }
+
+  mutex_exit(&dict_foreign_err_mutex);
+
+  ret = true;
+  if (nowait) {
+    locksys::Global_exclusive_try_latch guard{UT_LOCATION_HERE};
+    if (guard.owns_lock()) {
+      srv_printf_locks_and_transactions(file, trx_start_pos);
+    } else {
+      fputs("FAIL TO OBTAIN LOCK MUTEX, SKIP LOCK INFO PRINTING\n", file);
+      ret = false;
+    }
+  } else {
+    locksys::Global_exclusive_latch_guard guard{UT_LOCATION_HERE};
+    srv_printf_locks_and_transactions(file, trx_start_pos);
+  }
+  ...
+  fputs(
+      "--------\n"
+      "FILE I/O\n"
+      "--------\n",
+      file);
+  os_aio_print(file);
+  ...
+  fputs(
+      "----------------------\n"
+      "BUFFER POOL AND MEMORY\n"
+      "----------------------\n",
+      file);
+  ...
+  buf_print_io(file);
+
+  fputs(
+      "--------------\n"
+      "ROW OPERATIONS\n"
+      "--------------\n",
+      file);
+  ...
+  /* This is a dirty read, without holding trx_sys->mutex. */
+  fprintf(file, ULINTPF " read views open inside InnoDB\n",
+          trx_sys->mvcc->size());
+
+  n_reserved = fil_space_get_n_reserved_extents(0);
+  if (n_reserved > 0) {
+    fprintf(file,
+            ULINTPF
+            " tablespace extents now reserved for"
+            " B-tree split operations\n",
+            n_reserved);
+  }
+  ...
+  fputs(
+      "----------------------------\n"
+      "END OF INNODB MONITOR OUTPUT\n"
+      "============================\n",
+      file);
+  mutex_exit(&srv_innodb_monitor_mutex);
+  fflush(file);
+```
+
+段序与条件一览：
+
+| 段 | 来源 | 条件 |
+|---|---|---|
+| `BACKGROUND THREAD` | `srv_print_master_thread_info()` | 无条件 |
+| `SEMAPHORES` | `sync_print()` | 无条件 |
+| `LATEST FOREIGN KEY ERROR` | `ut_copy_file(dict_foreign_err_file)` | `!read_only && ftell(...) != 0` |
+| `LATEST DETECTED DEADLOCK` + `TRANSACTIONS` | `srv_printf_locks_and_transactions()` | `nowait` 时 try-latch 失败就**整段跳过**并打 `FAIL TO OBTAIN LOCK MUTEX...` |
+| `FILE I/O` | `os_aio_print()` | 无条件 |
+| `INSERT BUFFER AND ADAPTIVE HASH INDEX` | `ibuf_print()` + 各 AHI partition | 无条件 |
+| `LOG` | `log_print()` | 无条件 |
+| `BUFFER POOL AND MEMORY` | `buf_print_io()` | 无条件 |
+| `ROW OPERATIONS` | 多行 fprintf | `tablespace extents now reserved...` 需 `n_reserved > 0` |
+
+★ **`innodb_monitor_reset_all` 不是 monitor 的局部变量**——它是独立 sysvar（`ha_innodb.cc:23027`），属 `srv0mon.cc` 的计数器重置体系，与 `srv_printf_innodb_monitor()` 无任何调用关系。`srv_master_thread` 也只是被打印计数器（`srv0srv.cc:870-879`）：
+
+```cpp
+/** Prints counters for work done by srv_master_thread. */
+static void srv_print_master_thread_info(FILE *file) /* in: output stream */
+{
+  fprintf(file,
+          "srv_master_thread loops: " ULINTPF " srv_active, " ULINTPF
+          " srv_shutdown, " ULINTPF " srv_idle\n",
+          srv_main_active_loops, srv_main_shutdown_loops, srv_main_idle_loops);
+  fprintf(file, "srv_master_thread log flush and writes: " ULINTPF "\n",
+          srv_log_writes_and_flush);
+}
+```
+
+### ★ 代价：持什么锁
+
+| # | 锁 | 加 | 放 | 可退让？ |
+|---|---|---|---|---|
+| 1 | `srv_innodb_monitor_mutex` | `srv0srv.cc:1358` | `srv0srv.cc:1570` | 否，**全程持有** |
+| 2 | `dict_foreign_err_mutex` | `:1402` | `:1413` | 否，短临界区 |
+| 3 | lock_sys **全局排他** latch | `:1417`(try) / `:1425`(阻塞) | RAII 作用域末 | `nowait` 时可退让 |
+| 4 | AHI 各 partition latch（共享） | `:1458` | `:1460` | 否，每分区各持一次 |
+
+嵌套部分（`lock_print_info_all_transactions`）还会持 `trx_sys->mutex`（`lock0lock.cc:4997` 加 / `:5054` 放），且**打印锁详情时会临时释放**去读页（`:5035-5044`）。
+
+★ **最实质的一点**：`SHOW ENGINE INNODB STATUS` 走的是 **`nowait = false`**（`ha_innodb.cc:18973`），即**会阻塞等 lock_sys 全局排他 latch**。后台 monitor 线程才用退让机制：
+
+```cpp
+/** Maximum number of times allowed to conditionally acquire
+mutex before switching to blocking wait on the mutex */
+#define MAX_MUTEX_NOWAIT 20
+
+/** Check whether the number of failed nonblocking mutex
+acquisition attempts exceeds maximum allowed value. If so,
+srv_printf_innodb_monitor() will request mutex acquisition
+with mutex_enter(), which will wait until it gets the mutex. */
+#define MUTEX_NOWAIT(mutex_skipped) ((mutex_skipped) < MAX_MUTEX_NOWAIT)
+```
+
+```cpp
+    if (srv_print_innodb_monitor || 0 < srv_innodb_needs_monitoring.load()) {
+      /* Reset mutex_skipped counter every time the condition above becomes
+      true. This is to ensure we will not be blocked by lock_sys global
+      latch for short duration information printing, such as requested by
+      sync_array_print_long_waits() */
+      if (!last_srv_print_monitor) {
+        mutex_skipped = 0;
+        last_srv_print_monitor = true;
+      }
+
+      if (!srv_printf_innodb_monitor(stderr, MUTEX_NOWAIT(mutex_skipped),
+                                     nullptr, nullptr)) {
+        mutex_skipped++;
+      } else {
+        /* Reset the counter */
+        mutex_skipped = 0;
+      }
+```
+
+/* 【注】★ 这是全篇对"代价"最硬的证据：**后台 monitor 会先试 20 次非阻塞获取，
+   20 次都失败才退化成阻塞**——就是为了不把自己挂死在 lock_sys 上。
+   而前台的 `SHOW ENGINE INNODB STATUS` **没有这个保护**，直接阻塞。
+   所以在锁竞争激烈时执行这条命令，是有可能真的卡住的。 */
+
+### 死锁段：只保留最近一次
+
+★ `lock_print_info_and_deadlocks()` 与 `s_lock_deadlock_inited` **都不存在**。真身是 `lock_print_info_summary()` + `lock_print_info_all_transactions()`，状态变量是 `lock_deadlock_found`：
+
+```cpp
+/** We store info on the latest deadlock error to this buffer. InnoDB
+Monitor will then fetch it and print */
+static bool lock_deadlock_found = false;
+
+/** Only created if !srv_read_only_mode. I/O operations on this file require
+exclusive lock_sys latch */
+static FILE *lock_latest_err_file;
+```
+
+```cpp
+void lock_print_info_summary(FILE *file) {
+  ut_ad(locksys::owns_exclusive_global_latch());
+
+  if (lock_deadlock_found) {
+    fputs(
+        "------------------------\n"
+        "LATEST DETECTED DEADLOCK\n"
+        "------------------------\n",
+        file);
+
+    if (!srv_read_only_mode) {
+      ut_copy_file(file, lock_latest_err_file);
+    }
+  }
+```
+
+"只保留最近一次"的实现就是**每次 `rewind` 覆盖写**（`lock0lock.cc:6344-6359`）：
+
+```cpp
+/** rewind(3) the file used for storing the latest detected deadlock and
+print a heading message to stderr if printing of all deadlocks to stderr
+is enabled. */
+void Deadlock_notifier::start_print() {
+  /* I/O operations on lock_latest_err_file require exclusive latch on
+  lock_sys */
+  ut_ad(locksys::owns_exclusive_global_latch());
+
+  rewind(lock_latest_err_file);
+  ut_print_timestamp(lock_latest_err_file);
+
+  if (srv_print_all_deadlocks) {
+    ib::info(ER_IB_MSG_643) << "Transactions deadlock detected, dumping"
+                            << " detailed information.";
+  }
+}
+```
+
+末尾 `*** WE ROLL BACK TRANSACTION (N) ***` 与置位（`lock0lock.cc:6455-6475`）：
+
+```cpp
+  const auto victim_it =
+      std::find(trxs_on_cycle.begin(), trxs_on_cycle.end(), victim_trx);
+  ut_ad(victim_it != trxs_on_cycle.end());
+  const auto victim_pos = std::distance(trxs_on_cycle.begin(), victim_it);
+  ut::ostringstream buff;
+  buff << "*** WE ROLL BACK TRANSACTION (" << (victim_pos + 1) << ")\n";
+  print(buff.str().c_str());
+  DBUG_PRINT("ib_lock", ("deadlock detected"));
+
+#ifdef UNIV_DEBUG
+  /* We perform this check only after information is output, to give a
+  developer as much information as we can for debugging the problem */
+  for (const trx_t *trx : trxs_on_cycle) {
+    ut_ad(is_allowed_to_be_on_cycle(trx->lock.wait_lock));
+  }
+#endif /* UNIV_DEBUG */
+
+  lock_deadlock_found = true;
+}
+```
+
+/* 【注】★ `lock_deadlock_found` **一旦置位永不复位**——所以从这一刻起
+   每次 monitor 输出都会带上同一个死锁（直到被下一次 `rewind` 覆盖）。
+   这就是为什么"只保留最近一次"而不是"只打印一次"。 */
+
+### 相关系统变量
+
+```cpp
+static MYSQL_SYSVAR_BOOL(status_output, srv_print_innodb_monitor,
+                         PLUGIN_VAR_OPCMDARG,
+                         "Enable InnoDB monitor output to the error log.",
+                         nullptr, nullptr, false);
+
+static MYSQL_SYSVAR_BOOL(status_output_locks, srv_print_innodb_lock_monitor,
+                         PLUGIN_VAR_OPCMDARG,
+                         "Enable InnoDB lock monitor output to the error log."
+                         " Requires innodb_status_output=ON.",
+                         nullptr, nullptr, false);
+
+static MYSQL_SYSVAR_BOOL(
+    print_all_deadlocks, srv_print_all_deadlocks, PLUGIN_VAR_OPCMDARG,
+    "Print all deadlocks to MySQL error log (off by default)", nullptr, nullptr,
+    false);
+```
+
+/* 【注】① 三者默认都是 `false`，且 `PLUGIN_VAR_OPCMDARG` ⇒ 可 `SET GLOBAL` 动态改；
+   ② `innodb_status_output_locks` 的帮助文本写着 "Requires innodb_status_output=ON"，
+   但 **on_check/on_update 都是 nullptr，代码里没有强制联动**——
+   实际生效点是 `lock0lock.cc:5014` 的 `bool monitor = srv_print_innodb_lock_monitor;`，
+   即使 `innodb_status_output=OFF`，只要 `_locks=ON` 且执行了 SHOW，锁详情照样打印。 */
+
+★ **不存在 `Innodb_deadlocks`**（全仓 0 命中）。8.0.39 里**没有可从 SHOW STATUS 读的死锁计数器**——想统计死锁只能开 `innodb_print_all_deadlocks` 去 error log 数。唯一与 monitor 输出相关的 status var 是：
+
+```cpp
+    {"truncated_status_writes",
+     (char *)&export_vars.innodb_truncated_status_writes, SHOW_LONG,
+     SHOW_SCOPE_GLOBAL},
+```
+
+（对外名 `Innodb_truncated_status_writes`；链路 `srv_truncated_status_writes++` → `export_vars.innodb_truncated_status_writes`）
+
 ## 五、其余 SHOW 命令逐个
 
 ### 5.1 `SHOW ENGINE INNODB MUTEX`
@@ -751,6 +1828,135 @@ show_profiles_stmt:
 详见 [`processlist.md`](processlist.md)。
 
 ---
+
+### 改写总表：每个命令走哪条路
+
+| 命令 | 路径 | 改写目标 | 权限 |
+|---|---|---|---|
+| `SHOW [GLOBAL\|SESSION] STATUS` | A（PFS） | `performance_schema.global_status` / `session_status` | 表上 SELECT |
+| `SHOW [GLOBAL\|SESSION] VARIABLES` | A（PFS） | `performance_schema.global_variables` / `session_variables` | 表上 SELECT |
+| `SHOW PROCESSLIST` | A（PFS，可回落） | `performance_schema.processlist`；否则 `mysqld_list_processes()` | PROCESS（无则只看到自己） |
+| `SHOW CHARSETS` / `COLLATIONS` / `DATABASES` / `TABLES` / `COLUMNS` / `KEYS` / `TRIGGERS` / `PROCEDURES` / `EVENTS` | B（DD system view） | `I_S.CHARACTER_SETS` / `COLLATIONS` / `SCHEMATA` / `TABLES` / `COLUMNS` / **`SHOW_STATISTICS`** / `TRIGGERS` / `ROUTINES` / `EVENTS` | 表上 SELECT + schema 级 |
+| **临时表**的 `SHOW COLUMNS` / `KEYS` | B 的例外 | 老式 I_S 插件表 `SCH_TMP_TABLE_COLUMNS` / `SCH_TMP_TABLE_KEYS` | 直接放行 |
+| `SHOW ENGINE STATUS` / `MUTEX` | **noplan** | 不改写，直接 `ha_show_status()` | PROCESS |
+| `SHOW ENGINE LOGS` | **noplan** | `ha_show_status(HA_ENGINE_LOGS)` | FILE |
+| `SHOW CREATE TABLE` / `VIEW` | **noplan** | 直接读 DD | 表上 SELECT |
+| `SHOW BINLOG EVENTS` | — | — | `REPL_SLAVE_ACL` |
+| `SHOW BINARY LOGS` | — | — | `SUPER \| REPL_CLIENT_ACL` |
+| `SHOW DATABASES` | B | `I_S.SCHEMATA` | 仅 `--skip-show-database` 时要 `SHOW_DB_ACL` |
+
+改写发生在**解析期**（`PT_show_*::make_cmd`），不是执行期：
+
+```cpp
+Sql_cmd *PT_show_status::make_cmd(THD *thd) {
+  LEX *lex = thd->lex;
+  lex->sql_command = m_sql_command;
+
+  if (m_wild.str && lex->set_wild(m_wild)) return nullptr;  // OOM
+
+  if (m_var_type == OPT_SESSION) {
+    if (build_show_session_status(m_pos, thd, lex->wild, m_where) == nullptr)
+      return nullptr;
+  } else if (m_var_type == OPT_GLOBAL) {
+    if (build_show_global_status(m_pos, thd, lex->wild, m_where) == nullptr)
+      return nullptr;
+  }
+  return &m_sql_cmd;
+}
+```
+
+```cpp
+Sql_cmd *PT_show_variables::make_cmd(THD *thd) {
+  LEX *lex = thd->lex;
+  lex->sql_command = m_sql_command;
+
+  if (m_wild.str && lex->set_wild(m_wild)) return nullptr;  // OOM
+
+  if (m_var_type == OPT_SESSION) {
+    if (build_show_session_variables(m_pos, thd, lex->wild, m_where) == nullptr)
+      return nullptr;
+  } else if (m_var_type == OPT_GLOBAL) {
+    if (build_show_global_variables(m_pos, thd, lex->wild, m_where) == nullptr)
+      return nullptr;
+  }
+  return &m_sql_cmd;
+}
+```
+
+/* 【注】★ 因为改写发生在解析期，`SHOW STATUS LIKE 'xxx'` / `... WHERE ...`
+   都能自然地变成子查询上的 `WHERE`——**复用优化器**这一点在 parse tree 阶段就完成了，
+   而不是在执行时手搓过滤。 */
+
+### `SHOW CREATE TABLE`：noplan，直接走 DD
+
+```cpp
+/// Represents SHOW CREATE TABLE/VIEW statement.
+
+class Sql_cmd_show_create_table : public Sql_cmd_show_noplan {
+ public:
+  Sql_cmd_show_create_table(bool is_view, Table_ident *table_ident)
+      : Sql_cmd_show_noplan(SQLCOM_SHOW_CREATE),
+        m_is_view(is_view),
+        m_table_ident(table_ident) {}
+  bool check_privileges(THD *thd) override;
+  bool execute_inner(THD *thd) override;
+
+ private:
+  const bool m_is_view;
+  Table_ident *const m_table_ident;
+};
+```
+
+/* 【注】★ 它**没有**改写成 SELECT——因为"打印建表语句"无法用 SELECT 表达，
+   必须直接读 DD 生成文本。这是 `Sql_cmd_show_noplan` 存在的理由。 */
+
+### `SHOW PROFILE` / `SHOW PROFILES`
+
+★ 这两个 `SQLCOM_SHOW_PROFILE` / `SQLCOM_SHOW_PROFILES` 在 8.0.39 的
+`mysql_execute_command()` 枚举里**仍然存在**，但 `PROFILING` 功能在 8.0 已被 PFS 取代——
+`SHOW PROFILES` 会返回空或提示改用 `performance_schema`。排查请直接用 PFS 的
+`events_statements_*` 表族（见 [`pfs/pfs.md`](pfs/pfs.md)）。
+
+### 命令对象一览（`sql/sql_show.h`）
+
+```cpp
+class Sql_cmd_show_status : public Sql_cmd_show {
+ public:
+  Sql_cmd_show_status() : Sql_cmd_show(SQLCOM_SHOW_STATUS) {}
+  bool execute(THD *thd) override;
+};
+```
+
+```cpp
+class Sql_cmd_show_variables : public Sql_cmd_show {
+ public:
+  Sql_cmd_show_variables() : Sql_cmd_show(SQLCOM_SHOW_VARIABLES) {}
+};
+```
+
+```cpp
+class Sql_cmd_show_processlist : public Sql_cmd_show {
+ public:
+  Sql_cmd_show_processlist() : Sql_cmd_show(SQLCOM_SHOW_PROCESSLIST) {}
+  explicit Sql_cmd_show_processlist(bool verbose)
+      : Sql_cmd_show(SQLCOM_SHOW_PROCESSLIST), m_verbose(verbose) {}
+  bool check_privileges(THD *thd) override;
+  bool execute_inner(THD *thd) override;
+
+  void set_use_pfs(bool use_pfs) { m_use_pfs = use_pfs; }
+  bool verbose() const { return m_verbose; }
+
+ private:
+  bool use_pfs() { return m_use_pfs; }
+
+  const bool m_verbose{false};
+  bool m_use_pfs{false};
+};
+```
+
+/* 【注】★ `Sql_cmd_show_variables` **空实现**——它什么都不用做，
+   因为改写已在解析期完成，执行时只是走 `Sql_cmd_select::execute()`。
+   对比 `Sql_cmd_show_status` 还留了个 `execute()`（用于 PFS 未启用时的回落判断）。 */
 
 ## 六、可观测性
 

@@ -2476,6 +2476,8 @@ bool JOIN::optimize_rollup() {                                         // :11347
 | 3 | **临时表聚合** | `allow_group_via_temp_table == true` 且拿不到索引顺序 | 哈希序 | `MaterializeIterator` + `TemptableAggregateIterator` |
 | 4 | **先 filesort 再流式聚合** | `allow_group_via_temp_table == false`（`SQL_BIG_RESULT` / rollup / 部分 UDF 聚合）且拿不到索引顺序 | 分组键有序 | `SortingIterator` + `AggregateIterator` |
 
+> 第 2 行的执行期算法（`GroupIndexSkipScanIterator` 如何跳组、如何只取端点、infix 如何进位）见 [`../09_executor_iterator.md`](../09_executor_iterator.md) 2.2 节；它在 range 优化器里的适用条件与 `cost_group_min_max` 见 [`physical/08_range_optimizer.md`](physical/08_range_optimizer.md) 4.3 节。
+
 判定顺序（ASCII）：
 
 ```

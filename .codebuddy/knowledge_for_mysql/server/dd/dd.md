@@ -3084,7 +3084,7 @@ DD 表的读写用 **attachable transaction**（`transaction_impl.h:130-150`）�
 | `handlerton::alter_tablespace` | `old_ts_def` / `new_ts_def` | 表空间版 |
 | `Partition_handler::truncate_partition_low` / `exchange_partition_low` | `dd::Table *` | 分区操作 |
 
-★ 还有个专门的 `handler::add_extra_columns_and_keys()`——让 SE 在建表时把**隐藏列/隐藏键**（InnoDB 的 `DB_TRX_ID` / `DB_ROW_ID`、隐式主键）加进 `dd::Table`，**SQL 层不做任何校验**（"it is responsibility of SE to ensure that they are valid"）。
+★ 还有个专门的 `handler::get_extra_columns_and_keys()`（InnoDB 实现为 `ha_innobase::get_extra_columns_and_keys`，由 `dd_table.cc` 建 `dd::Table` 时调用）——让 SE 在建表时把**隐藏列/隐藏键**（InnoDB 的 `DB_TRX_ID` / `DB_ROW_ID`、隐式主键）加进 `dd::Table`，**SQL 层不做任何校验**（"it is responsibility of SE to ensure that they are valid"）。
 
 ★ 一条容易忽略的约束：WL 明确写了——只允许**支持原子 DDL 的引擎**调整 `dd::Table`，**SQL 层对不支持的引擎干脆不把调整过的对象存回 DD**（否则 DD 与 SE 会不同步）。区分标志就是 `HTON_SUPPORTS_ATOMIC_DDL`。
 
