@@ -2,7 +2,7 @@
 
 > 基于 MySQL 8.0.39 源码，涵盖 libmysqlclient 的分层复用、连接与认证的**两级状态机**、网络读写的四层下钻、文本/二进制两套协议 API、两种结果集读法、压缩、错误与重连、异步接口。
 >
-> **边界**：本篇讲**客户端库**（`libmysql/` 与 `sql-common/client*.cc`）如何把 API 调用翻译成协议包、再把回包解码回用户结构。服务端如何分派 `COM_*`、如何解析 PS 见 [`query/01_protocol_to_dispatch.md`](query/01_protocol_to_dispatch.md) 与 [`query/12_prepared_statement.md`](query/12_prepared_statement.md)；驱动层 `interpolateParams` 的往返对照见前者的 PS 小节。
+> **边界**：本篇讲**客户端库**（`libmysql/` 与 `sql-common/client*.cc`）如何把 API 调用翻译成协议包、再把回包解码回用户结构。服务端如何分派 `COM_*`、如何解析 PS 见 [`query/01_protocol_to_dispatch.md`](../server/query/01_protocol_to_dispatch.md) 与 [`query/12_prepared_statement.md`](../server/query/12_prepared_statement.md)；驱动层 `interpolateParams` 的往返对照见前者的 PS 小节。
 
 ## 目录
 
@@ -3393,6 +3393,6 @@ int mysql_get_socket_descriptor(MYSQL *mysql) {
 - X/Open CAE Specification, *Distributed Transaction Processing: The SQL CLI*（1992）；ISO/IEC 9075-3 SQL/CLI
 
 **相关文档**
-- 服务端对端：`COM_*` 分派与协议包格式见 [`query/01_protocol_to_dispatch.md`](query/01_protocol_to_dispatch.md)
-- 服务端 PS 实现：`prepare()` 的 arena 切换、`COM_STMT_EXECUTE` 参数绑定见 [`query/12_prepared_statement.md`](query/12_prepared_statement.md)
-- 驱动层对照：go-sql-driver 的默认往返与 `interpolateParams` 见 [`query/01_protocol_to_dispatch.md`](query/01_protocol_to_dispatch.md) 的「Prepared Statement 的差异」小节
+- 服务端对端：`COM_*` 分派与协议包格式见 [`query/01_protocol_to_dispatch.md`](../server/query/01_protocol_to_dispatch.md)
+- 服务端 PS 实现：`prepare()` 的 arena 切换、`COM_STMT_EXECUTE` 参数绑定见 [`query/12_prepared_statement.md`](../server/query/12_prepared_statement.md)
+- 驱动层对照：go-sql-driver 的默认往返与 `interpolateParams` 见 [`query/01_protocol_to_dispatch.md`](../server/query/01_protocol_to_dispatch.md) 的「Prepared Statement 的差异」小节

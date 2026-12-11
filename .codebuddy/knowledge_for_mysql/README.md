@@ -6,6 +6,8 @@
 
 **想理解一条 SQL 怎么执行** → [`server/query/README.md`](server/query/README.md)（主链全景 + 6 层中间表示图）
 
+**想理解客户端怎么把一行输入变成协议包** → [`client/`](client/)（mysql CLI 的切分与渲染 + libmysqlclient 的连接/协议）
+
 **想查某个具体机制** → 用下面的目录索引
 
 **★ 要新增或修改一篇文档** → 动笔前必读：① 本文「如何新增文档」（放哪、拆不拆、编号）② 本文「准入标准」③ [`_template.md`](_template.md)（单篇骨架 + 动笔自检）④ 先扫目录索引 + 读相关篇「边界」行，避免重复。
@@ -39,7 +41,7 @@
 
 ## 目录索引
 
-> **顶层分类轴**：`server/`、`innodb/`、`feat/` 是**源码知识**（按代码位置 / 跨层特性）；`infra/`、`index/` 是**横切主题**（基础设施 = 数据结构+锁；索引 = 横跨 SQL 语法/优化器/引擎存储）；`cloud/`、`papers/` 是**外部知识**（部署环境 / 论文剖析），以源码库之外的材料为事实来源。
+> **顶层分类轴**：`client/`、`server/`、`innodb/`、`feat/` 是**源码知识**（按代码位置 / 跨层特性）；`infra/`、`index/` 是**横切主题**（基础设施 = 数据结构+锁；索引 = 横跨 SQL 语法/优化器/引擎存储）；`cloud/`、`papers/` 是**外部知识**（部署环境 / 论文剖析），以源码库之外的材料为事实来源。
 >
 > 条目风格：**文件名 + 一句话定位**。机制细节在正文里，不进索引（见「收尾检查清单」第 1 条）。
 
@@ -52,8 +54,6 @@
 | [field.md](server/field.md) | 列：`Field` 类继承树与类型系统、`store` ↔ `val_*` 值协议、行缓冲存储布局、与 Item/TABLE/handler/DD 的接缝 |
 | [table.md](server/table.md) | 表：DD → `TABLE_SHARE` → `TABLE` → `Table_ref` 四层表示、表缓存与通用操作 |
 | [handler.md](server/handler.md) | server ↔ 存储引擎分界面：handler/handlerton 分层 |
-| [client_api.md](server/client_api.md) | 客户端库 libmysqlclient：VIO/NET 复用、连接与认证状态机、文本/二进制两套 API、store/use 两种结果集、异步接口 |
-| [mysql_cli.md](server/mysql_cli.md) | 命令行客户端 `client/mysql.cc`：输入组织与语句切分、内置命令分派、结果渲染、Ctrl-C 与重连 |
 | [lifecycle/](server/lifecycle/) | 服务器生命周期 3 篇：initialize / startup / shutdown |
 | [auth/](server/auth/) | 认证与授权：authentication / authorization / account_management（导航见 [`auth/README.md`](server/auth/README.md)） |
 | [replication/](server/replication/) | 复制：binlog 格式与组提交、GTID、MTS 并行复制、从库线程与 relay log、半同步；工具篇 [`mysqlbinlog.md`](server/replication/mysqlbinlog.md) |
@@ -65,6 +65,15 @@
 | [infra/](server/infra/) | 通用机制：dbug、pfs、vio、variables、encoding、charset、io_cache、mtr、build、reading_guide |
 | [plugin/](server/plugin/) | 插件/组件/服务框架（入口 [`architecture.md`](server/plugin/architecture.md)）+ 具体插件：clone、mysqlx、keyring、validate_password |
 | ~~logging/~~ | ⚠️ 已整体迁入 [`infra/observability/logging/`](infra/observability/logging/)（general_log / error_log / slow_log 均为观测手段） |
+
+### client/ —— 客户端侧
+
+> 第一主语是"连接到服务端的那一端"：客户端库与命令行程序。协议字节布局、`COM_*` 分派在 server 侧文档里，这里只讲"调用方怎么组织输入与输出"。
+
+| 文件 | 内容 |
+|---|---|
+| [client_api.md](client/client_api.md) | 客户端库 libmysqlclient：VIO/NET 复用、连接与认证状态机、文本/二进制两套 API、store/use 两种结果集、异步接口 |
+| [mysql_cli.md](client/mysql_cli.md) | 命令行客户端 `client/mysql.cc`：输入组织与语句切分、内置命令分派、结果渲染、Ctrl-C 与重连 |
 
 ### [innodb/](innodb/) —— 存储引擎
 
@@ -241,6 +250,9 @@
   │
   ├─ 是"观察/调试主链的工具"吗？（EXPLAIN、trace）
   │     是 → server/query/ 下，但在 README 归入「横切内容」，不占主链步骤
+  │
+  ├─ 是"客户端侧"吗？（libmysqlclient / mysql 命令行 / 客户端认证插件）
+  │     是 → client/（库与程序各自成篇，不要塞进 server/）
   │
   ├─ 是 server 与存储引擎的接口本身吗？
   │     是 → server/handler.md（唯一的边界文档，留在 server/ 根）
