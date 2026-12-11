@@ -1058,6 +1058,39 @@ Per_thread_connection_handler::kill_blocked_pthreads();   ← 先把缓存线程
 - `sql/sql_connect.cc`：`thd_prepare_connection()` / `login_connection()` / `check_connection()`
 - `sql/auth/sql_authentication.cc`：`check_restrictions_for_com_connect_command()`
 
+### 十、长连接在 server 侧的完整账本
+
+长连接"长"的不是 socket，而是**一个常驻的会话对象**；在 Per_thread 下还额外常驻一个 OS 线程。
+
+**保持机制**：`handle_connection()` 里的 `while (thd_connection_alive(thd)) { if (do_command(thd)) break; }`。空闲时线程阻塞在 `my_net_read` → `vio_read`，带的是 **socket 读超时**：
+
+- `wait_timeout` → `SESSION_VAR(net_wait_timeout)`
+- `interactive_timeout` → `SESSION_VAR(net_interactive_timeout)`；认证时若客户端带 `CLIENT_INTERACTIVE`，则赋给 `net_wait_timeout`（`sql_authentication.cc`）
+- `do_command` 里 `my_net_set_read_timeout(net, thd->variables.net_wait_timeout)`
+
+所以"空闲连接被断开"是**读超时返回错误**的结果，**不是后台线程扫描**（线程池/Percona 才有 `timeout_check` 定时器）。应用侧保活（ping）就是在重置这个读超时。
+
+**三个常驻对象**：
+
+| 占用 | 空闲时 | 说明 |
+|---|---|---|
+| OS 线程 | 占着 | 1MB 虚拟栈（物理按需）+ 内核栈；阻塞在 read，CPU≈0 |
+| THD + NET + 会话变量 | 占着 | `my_net_init` 的 `malloc`、整份 `System_variables`；实打实的内存 |
+| `max_connections` 配额 | 占着 | 空闲与活跃一样计入 `connection_count` |
+
+**隐性成本：会话状态累积**。语句级清理与连接级清理是分开的：
+
+| 时点 | 函数 | 清什么 |
+|---|---|---|
+| 每条语句后 | `cleanup_after_query()` | 语句级资源 |
+| **断开/重置时** | `cleanup_connection()` | `stmt_map.reset()`（prepared statements）、`user_vars.clear()`（用户变量）、`cleanup()`（临时表/表/LOCK/事务）、`sp_cache_clear` |
+
+所以长连接期间用户变量、prepared statements、临时表、未提交事务会**持续驻留**。应用侧应周期性 `COM_RESET_CONNECTION`（`mysql_reset_connection()`），它就是 `cleanup_connection()` 的轻量调用。
+
+**与线程池的关系**：Per_thread 假设"连接数 ≈ 活跃度"，长连接打破它；线程池把连接与线程解耦后，空闲长连接只占 `fd + THD`，不占 worker——这正是"大量长连接、少量活跃"场景线程池收益最大的原因。
+
+**运维判据**：`Threads_connected - Threads_running` 大、`PROCESSLIST` 中 `Command=Sleep` 且 `Time` 大 ⇒ 大量空闲长连接；连接池总上限之和必须 ≤ `max_connections`，且保活间隔必须 < `wait_timeout`。
+
 **相关文档**
 
 - ★ **连接线程如何调用进 InnoDB、两族线程如何咬合**（THD↔trx 绑定、后台线程的 internal THD、并发闸门、关机握手）：[`../../infra/threading_architecture.md`](threading_architecture.md)「七、server ↔ InnoDB 的交互边界」

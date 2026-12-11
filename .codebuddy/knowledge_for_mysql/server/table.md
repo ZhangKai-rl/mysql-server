@@ -110,6 +110,34 @@ struct TABLE {
 
 **SHARE vs TABLE 的分工**：定义（列类型、索引、自增定位）在 SHARE 全局共享；运行态（行 buffer、自增运行值、handler 指针）在 TABLE 会话私有。
 
+#### ★ 列位图：`read_set` / `write_set` / `read_set_internal` 的分工
+
+`TABLE` 上有多个 `MY_BITMAP`（`sql/table.h`），语义各不相同——**用错会导致虚拟列读 NULL，或 buffer 里多存无用列**：
+
+| 位图 | 准确语义 | 谁设置 / 谁消费 |
+|---|---|---|
+| `read_set`（指针，指向 `def_read_set` 或临时位图） | 执行引擎**需要处理**的列，**包含虚拟生成列的基列**（要算虚拟列） | 解析期（每个解析到的字段置位）；binlog 场景由 `mark_columns_per_binlog_row_image` 按 `binlog_row_image` 额外标记；**消费：告诉存储引擎读哪些列** |
+| `read_set_internal` | 查询**显式引用**的列，**不含**虚拟生成列的隐式基列 | **执行引擎内部搬行**（join buffer / 聚合 buffer / sort buffer）用它——基列不必存进 buffer，且覆盖索引扫描时基列可能根本读不到 |
+| `write_set`（指针） | 本语句写的列 | DML 解析；binlog 行镜像 |
+| `cond_set` | 查询条件引用的字段 | 仅当 `optimizer_condition_fanout_filter=on`；只算 WHERE 与 inner join 的 ON（不算 outer join 的 ON / HAVING——后者作用于组） |
+| `def_fields_set_during_insert` | INSERT 里**显式指定**的列 | 避免 MEM_ROOT 分配 |
+| `tmp_set` / `pack_row_tmp_set` | 临时计算 / `PACK_ROW` 打包 | 调用点临时 |
+
+`read_set` 的注释（`sql/table.h`）点明两个易漏处：
+
+> For virtual generated columns, the underlying base columns are also added, since they are required in order to calculate the virtual generated columns.
+> ...for binary logging purposes, the bitmaps are set according to the settings of `@@binlog_row_image`. Therefore, for logging purposes, some additional fields ... may be flagged in the read and write sets.
+
+★ 所以 `read_set` 在不同阶段可能被**替换指针**（注释："in some cases, we switch the read set around during various phases; note that it is a pointer"）——它表示"当前阶段生效的列集合"，不是"语句的固定属性"。
+
+★ **为什么位图是整个执行链的枢纽**：它同时回答三个问题——
+
+1. **引擎该读哪些列**（`row_sel_store_mysql_rec` 的 `cols`）→ 决定回表量 / 覆盖索引是否成立；
+2. **binlog 该记哪些列**（行镜像）→ 决定 row event 大小、以及从库找行时有哪些可用列；
+3. **回放该怎么比**（`record_compare` / `make_hash_key` 的 `cols`）→ 决定比对范围。
+
+一条"无主键表回放缓"的链里，`cols` 从 binlog 行镜像一路传到 hash 与 compare——就是这个位图在跨层传递（详见 [`replication/replica.md`](replication/replica.md)「行事件的"找行"」）。
+
 ### Table_ref（原 TABLE_LIST）
 
 把语句 FROM 中的多张表串成链表，每个节点持有一个 `TABLE*`。8030 叫 `TABLE_LIST`、8039 改名 `Table_ref`——同一类型的两代命名，读老文章时需注意。

@@ -60,6 +60,24 @@ INDEX 辅助表（每张）：主键 (word, first_doc_id) 聚簇
 
 **4. node 是追加单元**：同一个 word 在磁盘上是**多行**（多 node），每行覆盖一段不重叠的 doc_id 区间。cache 已 sync 的 node 不再追加（不可变），新文档开新 node——这使"内存 cache → 落盘"变成纯追加，无需改写已刷数据。
 
+### ★ 为什么必须是倒排：B-tree 的能力边界
+
+全文索引不能用 B-tree 实现，原因不是"性能"，而是**数据结构表达能力**：
+
+| 需求 | B-tree 能做到吗 | 为什么 |
+|---|---|---|
+| `LIKE 'abc%'`（前缀） | 可以 | 键有序，前缀是连续区间 |
+| `LIKE '%abc%'`（任意子串） | **不能** | 前缀之后的匹配不是有序性可表达的；只能全表扫 + 逐行字符串匹配 |
+| "哪个文档包含词 w" | **不能** | B-tree 的键是"一个值"，而"词 → 多个文档"是**一对多**；一个键只能指向一行 |
+| **词频 / 位置** | **不能** | 记录里没有"这个词在该文档的第几个位置"这种**多值属性**，即使塞进去也无法按位置查询 |
+| 词的集合运算（AND/OR/NOT） | **不能** | 需要"取两个 doc_id 集合的交/并/差"，B-tree 只提供点查/范围，不提供集合代数 |
+
+★ 倒排的本质是**把"文档 → 词"的关系转置成"词 → 文档列表"**（posting list），每条 posting 里还带 **position 数组**（tf 的来源）。"多值 + 位置"这两类信息都不是"键 → 单行"的 B-tree 能表达的。
+
+★ 但注意：**倒排的物理载体仍然是 B-tree**——6 张 INDEX 辅助表内部就是 InnoDB 聚簇索引，主键 `(word, first_doc_id)`。准确说法是"**倒排是逻辑结构，B-tree 是它的物理容器**"：B-tree 负责"按 word 定位到 node 行"，ilist 的字节流负责"node 内多文档 + 多 position"的压缩存储。
+
+★ 这也解释了 ilist 为什么存在：**B-tree 一行只能存一个 bool/blob**，而"一个词的全部 posting"可能极大——所以用"多行 node + 每行一段 ilist"把大 posting list 分块，每块再 delta 编码。
+
 ### 理论溯源
 
 - 倒排索引（inverted index）是信息检索的经典结构；SQLite FTS、Elasticsearch 等同源。
@@ -208,6 +226,63 @@ SELECT doc_count, ilist
 - 行回调展开 ilist（上文读端），node 边界由 `first_doc_id` 校验衔接；
 - 过滤已删 doc（见下节）后进打分结构（`fts_word_freq_t::doc_freqs`，tf × idf² 见 [`../feat/fts.md`](../feat/fts.md)）。
 
+#### 读端：`fts_query_read_node` 的列展开与 node 裁剪
+
+`fts_query_read_node`（`fts0que.cc`）是"一行结果 → 一个 node"的落地函数：
+
+```cpp
+static dberr_t fts_query_read_node(fts_query_t *query, const fts_string_t *word,
+                                   que_node_t *exp) {
+  /* 词频结构在 query->word_freqs 红黑树里；通配搜索用"搜索词"作键 */
+  term.f_len = (query->cur_node->type == FTS_AST_TERM &&
+                query->cur_node->term.wildcard)
+                   ? query->cur_node->term.ptr->len
+                   : word->f_len;
+  memcpy(term.f_str, /* ... */);
+  ret = rbt_search(query->word_freqs, &parent, &term);   // 必须命中
+  ut_a(ret == 0);
+  word_freq = rbt_value(fts_word_freq_t, parent.last);
+
+  /* ★ 按 SELECT 的列顺序遍历（i 从 1 开始：第 0 列 word 已被调用方读过） */
+  for (i = 1; exp && !skip; exp = que_node_get_next(exp), ++i) {
+    dfield_t *dfield = que_node_get_val(exp);
+    byte *data = (byte *)dfield_get_data(dfield);
+    ulint len = dfield_get_len(dfield);
+    ut_a(len != UNIV_SQL_NULL);
+
+    switch (i) {
+      case 1: /* DOC_COUNT */
+        word_freq->doc_count += mach_read_from_4(data);    // ★ 跨 node 累加
+        break;
+      case 2: /* FIRST_DOC_ID */
+        node.first_doc_id = fts_read_doc_id(data);
+        if (query->oper == FTS_EXIST && query->upper_doc_id > 0 &&
+            node.first_doc_id > query->upper_doc_id) skip = true;
+        break;
+      case 3: /* LAST_DOC_ID */
+        node.last_doc_id = fts_read_doc_id(data);
+        if (query->oper == FTS_EXIST && query->lower_doc_id > 0 &&
+            node.last_doc_id < query->lower_doc_id) skip = true;
+        break;
+      case 4: /* ILIST */
+        error = fts_query_filter_doc_ids(query, &word_freq->word, word_freq,
+                                         &node, data, len, false);
+        break;   // 解码 + 过滤已删 + 累加 tf
+      default: ut_error;
+    }
+  }
+  if (!skip) ut_a(i == 5);   // 五列必须都读到
+  return error;
+}
+```
+
+四个关键设计：
+
+1. **列顺序即协议**：`case 1..4` 必须与内嵌 SQL 的 `SELECT doc_count, ilist ...` 列序严格对应（源码注释 "The column numbers below must match the SELECT"）——顺序错了不会报错，只会把 ilist 当 doc_count 读。
+2. **`DOC_COUNT` 跨 node 累加**（`+=`），而 `freq`（tf）**不跨 node 累加**（见上节）——两个不同的统计量：`doc_count` 是"该词出现在多少文档"（idf 的分子），tf 是"当前文档里出现几次"。
+3. **node 级裁剪**：`FTS_EXIST` 模式下若 node 的 `[first_doc_id, last_doc_id]` 与查询的 `[lower_doc_id, upper_doc_id]` 不相交 → `skip = true`，**整个 node 的 ilist 不解码**。
+4. ★ **裁剪不影响 `doc_count`**：case 1 在 case 2/3 之前执行，所以即使后面 `skip`，`DOC_COUNT` 已累加——源码注释明说 "we always want to read the doc_count irrespective of the suitablility of the row"，因为 idf 需要**全量** doc_count，不能因裁剪少算。
+
 #### 从 ilist 到打分：tf × idf² 的数据流
 
 **ilist 的 position 计数就是 tf**（`fts_query_filter_doc_ids`，`fts0que.cc:2958-3077`）：
@@ -279,6 +354,113 @@ for (rbt_node = rbt_first(index_cache->words); rbt_node; rbt_node = rbt_next(...
 ```
 
 `fts_write_node` 最终执行 `INSERT INTO $index_table VALUES (:token, :first_doc_id, :last_doc_id, :doc_count, :ilist)`——**sync 不改写已有行，只追加新 (word, first_doc_id) 行**；node 标记 `synced`，回滚时 `fts_sync_index_reset` 置回。
+
+
+`fts_cache_add_doc`（`fts0fts.cc`）是"doc 的 tokens → cache 里的 word node"的落地函数：
+
+```cpp
+static void fts_cache_add_doc(fts_cache_t *cache, fts_index_cache_t *index_cache,
+                              doc_id_t doc_id, ib_rbt_t *tokens) {
+  if (!tokens) return;
+  ut_ad(rw_lock_own(&cache->lock, RW_LOCK_X));
+  ulint n_words = rbt_size(tokens);
+
+  /* ★ 破坏性遍历：每轮取 first 再 remove，不用迭代器 */
+  for (node = rbt_first(tokens); node; node = rbt_first(tokens)) {
+    fts_tokenizer_word_t *word;
+    fts_node_t *fts_node = nullptr;
+    fts_token_t *token = rbt_value(fts_token_t, node);
+
+    word = fts_tokenizer_word_get(cache, index_cache, &token->text);   // 取/建 word
+    if (!word) { ut::free(rbt_remove_node(tokens, node)); continue; }
+
+    if (ib_vector_size(word->nodes) > 0)
+      fts_node = (fts_node_t *)ib_vector_last(word->nodes);  // 该 word 的最后一个 node
+
+    if (fts_node == nullptr || fts_node->synced ||
+        fts_node->ilist_size > FTS_ILIST_MAX_SIZE ||
+        doc_id < fts_node->last_doc_id) {                    // ★ 四个轮转条件
+      fts_node = (fts_node_t *)ib_vector_push(word->nodes, nullptr);
+      memset(fts_node, 0x0, sizeof(*fts_node));
+      cache->total_size += sizeof(*fts_node);
+    }
+
+    fts_cache_node_add_positions(cache, fts_node, doc_id, token->positions);  // 追加编码
+    ut::free(rbt_remove_node(tokens, node));
+  }
+
+  /* 记录文档长度（token 数）——打分不用长度归一化，但留作统计 */
+  doc_stats = (fts_doc_stats_t *)ib_vector_push(index_cache->doc_stats, nullptr);
+  doc_stats->doc_id = doc_id;
+  doc_stats->word_count = n_words;
+  if (doc_id > cache->sync->max_doc_id) cache->sync->max_doc_id = doc_id;
+}
+```
+
+★ **四个 node 轮转条件**各对应一个约束：
+
+| 条件 | 含义 | 为什么 |
+|---|---|---|
+| `fts_node == nullptr` | 该 word 首次出现 | 必须建 node |
+| `fts_node->synced` | 该 node 已落盘 | 落盘 ilist **不可变**（delta 链不能改），只能新开 |
+| `ilist_size > FTS_ILIST_MAX_SIZE` | node 太大 | 单行 blob 有上限；查询也按 node 分段读 |
+| **`doc_id < fts_node->last_doc_id`** | **doc_id 回退** | ★ 最易忽略：并发事务的 doc_id 分配可能乱序（后提交的事务 doc_id 更小），delta 编码要求**非负**，回退时必须新开 node |
+
+★ 最后一条说明：**node 内 doc_id 必须单调递增**——这是 delta 编码的前提；一旦要追加更小的 doc_id，唯一选择就是开新 node（代价：该 word 多一行、查询多读一行）。
+
+★ 循环用 `rbt_first` + `rbt_remove_node` 而不是迭代器：`fts_tokenizer_word_get` 可能**创建新 word 节点**，红黑树迭代器会失效——用"每次取最小再删"规避。
+
+#### 落盘：`fts_write_node`（只 INSERT，不 UPDATE）
+
+sync 时 `fts_sync_write_words` 对每个未同步 node 调 `fts_write_node`（`fts0fts.cc`）：
+
+```cpp
+dberr_t fts_write_node(trx_t *trx, que_t **graph, fts_table_t *fts_table,
+                       fts_string_t *word, fts_node_t *node) {
+  ut_a(node->ilist != nullptr);
+
+  /* 复用已解析的查询图：同一 sync 周期所有 node 共用一条 INSERT */
+  if (*graph) info = (*graph)->info;
+  else {
+    info = pars_info_create();
+    fts_get_table_name(fts_table, table_name);
+    pars_info_bind_id(info, true, "index_table_name", table_name);
+  }
+
+  pars_info_bind_varchar_literal(info, "token", word->f_str, word->f_len);
+
+  /* ★ doc_id 转"存储字节序"——与 ilist 的 delta 编码同源 */
+  fts_write_doc_id((byte *)&first_doc_id, node->first_doc_id);
+  fts_bind_doc_id(info, "first_doc_id", &first_doc_id);
+  fts_write_doc_id((byte *)&last_doc_id, node->last_doc_id);
+  fts_bind_doc_id(info, "last_doc_id", &last_doc_id);
+
+  ut_a(node->last_doc_id >= node->first_doc_id);
+
+  mach_write_to_4((byte *)&doc_count, node->doc_count);
+  pars_info_bind_int4_literal(info, "doc_count", (const uint32_t *)&doc_count);
+  pars_info_bind_literal(info, "ilist", node->ilist, node->ilist_size,
+                         DATA_BLOB, DATA_BINARY_TYPE);
+
+  if (!*graph) {
+    *graph = fts_parse_sql(fts_table, info,
+                           "BEGIN\n"
+                           "INSERT INTO $index_table_name VALUES"
+                           " (:token, :first_doc_id,"
+                           "  :last_doc_id, :doc_count, :ilist);");
+  }
+
+  error = fts_eval_sql(trx, *graph);   // 执行 INSERT
+  ++n_nodes;
+  return error;
+}
+```
+
+三个要点：
+
+1. **只有 `INSERT`，没有 `UPDATE`**——落盘永不改写已有行，这是"ilist 不可变"在语句层面的体现；node 轮转（`fts_cache_add_doc` 的四个条件）保证新行 `(word, first_doc_id)` 不与旧行冲突。
+2. **doc_id 与 doc_count 都转"存储字节序"**（`fts_write_doc_id` / `mach_write_to_4`）——主键比较与 ilist 的 delta 编码必须同一套字节序；不转换会导致"索引列里的 doc_id"与"ilist 解码出的 doc_id"不一致。
+3. **`pars_info_t` + `que_t` 是 InnoDB 内部的轻量 SQL 执行引擎**（`fts_parse_sql` / `fts_eval_sql`）——FTS 的读写不是直接调 `ha_*`，而是通过它操作辅助表；`*graph` 复用已解析的查询图，避免每个 node 重新 parse。
 
 #### 删除的旁路表示与 optimize 合并
 

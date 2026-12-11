@@ -1661,6 +1661,47 @@ longlong Item_field::val_time_temporal() {
 
 ---
 
+#### ★ `val_str` 的双缓冲契约
+
+`val_str` 有两层签名（`sql/field.h`）：
+
+```cpp
+String *val_str(String *str) const { return val_str(str, str); }   // 便捷重载：只给一个缓冲
+virtual String *val_str(String *, String *) const = 0;             // 核心：两个缓冲（buf, tmp）
+```
+
+★ **为什么核心签名要两个缓冲**：类型转换到字符串时，某些实现需要临时空间（如 decimal 格式化、字符集转换、`Field_bit` 拼装），若只给一个缓冲，临时结果会覆盖已有数据。基类的便捷重载把 `str` 同时当 `buf` 与 `tmp` 传下去——**只有确定不需要临时空间的子类才安全**；需要临时空间的子类必须区分两者。
+
+调用方（如 `make_hash_key` 里的 `f->val_str(&tmp)`）通常走便捷重载。核心签名的契约是：**返回值可能指向 `buf`、`tmp` 或字段内部缓冲区，调用方不能假设是哪一个，必须立即使用、不能长期持有**。
+
+#### ★ `cmp_binary_offset` / `cmp_offset`：把"另一条记录的同列"带进来
+
+`Field` 的 `ptr` 是"当前记录缓冲里本字段的起点"。要比较"同一条记录的两个版本"（`record[0]` vs `record[1]`），不能传两个指针，而是传**行偏移**：
+
+```cpp
+virtual int cmp_offset(ptrdiff_t row_offset) const {
+  return cmp(ptr, ptr + row_offset);          // 按字段语义比较
+}
+virtual int cmp_binary_offset(ptrdiff_t row_offset) const {
+  return cmp_binary(ptr, ptr + row_offset);   // 按二进制比较（memcmp）
+}
+```
+
+调用点统一传 `table->s->rec_buff_length`（**一条记录的长度**）——`record[0]` 与 `record[1]` 通常就是同一块缓冲里相邻的两条：
+
+- `record_compare`（复制回放）：`field->cmp_binary_offset(table->s->rec_buff_length)`；
+- `sql_update.cc`：UPDATE 判断"字段值是否真的变了"，用的也是同一个 API。
+
+★ 一个反直觉的特化：`Field_bit` 把 `cmp_binary_offset` **重定向到 `cmp_offset`**：
+
+```cpp
+int cmp_binary_offset(ptrdiff_t row_offset) const final {
+  return cmp_offset(row_offset);
+}
+```
+
+因为 BIT 类型的数据存得"不连续"（一部分在 null 位图区、一部分在记录头），`val_str` 的布局与 `memcmp` 的布局不一致——它的"二进制比较"必须走语义比较 `cmp`，而不能用基类的 `cmp_binary`（纯 `memcmp`）。这也是"为什么不能对所有 Field 无脑用 memcmp"的一个具体反例。
+
 ### 三、存储布局：ptr、长度头、NULL 位与 pack_length
 
 > 补充源码坐标（章首表之外的）：`[F13]` sql/table.cc、`[F14]` sql/dd_table_share.cc、`[F15]` sql/default_values.cc、`[F16]` include/my_base.h、`[F17]` sql/sql_tmp_table.cc；另 InnoDB 侧的 `get_field_offset()` 在 `storage/innobase/handler/ha_innodb.cc`。

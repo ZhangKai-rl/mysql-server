@@ -1369,6 +1369,40 @@ ESTABLISHED ──arm──► ARMED ──事件──► QUEUED ──取到�
    另有 KILLED / EXPIRED 终态
 ```
 
+#### 2.5 连接 / THD / worker：三层对象模型
+
+这是理解线程池最容易混的一处。三者是**三个独立对象**，关系只有两条：
+
+| 对象 | 类型 | 代表什么 | 生命周期 |
+|---|---|---|---|
+| **连接** | `tp_client_low_level_t` | 一条客户端连接（fd + 调度状态 + `THD*`） | accept → 连接关闭 |
+| **THD** | `THD` | 会话（PSI、变量、事务、锁、表） | `create_thd_and_authenticate_conn()` → `destroy_thd()` |
+| **worker** | `tp_thread_t` | 执行者（栈 + 执行期状态） | 线程池启动 → shutdown |
+
+```
+连接 ⊃ THD        1:1   （client_cntx->thd，同生共死）
+连接 ↔ worker     N:M   （执行期临时绑定，client_cntx->processing_thread 记录 owner）
+```
+
+**worker 不拥有连接，也不拥有 THD**。它只在 `thread_attach()` 到 `thread_detach()` 之间临时借用：
+
+- `thread_attach`：`thd_set_thread_stack` + `set_user_psi_env` + `thd_store_globals`（把**已存在的 THD** 挂到 OS 线程 TLS）
+- `thread_detach`：摘掉 `current_thd` / `THR_KEY_mysys`，清 PFS 身份
+
+所以"worker 是无状态执行者"的准确含义是：**worker 不持有连接的生命周期状态**，不是零状态。它确实持有执行期状态：
+
+| worker 持有 | 说明 |
+|---|---|
+| `client_low_level_cntx` | 当前借用的连接（一次事件后置空） |
+| `time_of_attach` | attach 时刻（stall 判定与长事务统计都靠它） |
+| `stalled` / `contributes_to_threads_active` | 配额相关 |
+| `state`（`Thread_state`） | 执行/睡眠状态机 |
+| `event_count` | 已处理事件数 |
+
+**THD 绝不随 worker 重建**：THD 很重（变量、PSI、事务），挂在连接上；worker 只是执行时短暂绑定。连接关闭时 `tp_full_cleanup` → `destroy_thd`。
+
+> 对照 Per_thread：那里是"连接 = 线程 = THD"三者绑定，`thread_cache` 只复用 **pthread**，THD 仍每连接新建（`init_new_thd`）。
+
 ### 三、连接生命周期
 
 #### 3.1 分配（round-robin）
@@ -1415,6 +1449,16 @@ prepare_rc = thd_prepare_connection(thd);                    // 认证
 `MAX_ADMIN_THREAD_GROUPS = 1`。拥有 `TP_CONNECTION_ADMIN` 权限的连接被路由到这里，即使所有普通组堵死仍能连进来执行 `KILL`。
 
 > 官方："must be granted explicitly. **It is not granted to any user by default.**"
+
+**admin 组 / admin port / extra_port 是三个层面的东西，配额规则不同**：
+
+| | 层面 | 与 `max_connections` 的关系 |
+|---|---|---|
+| **admin 组**（MySQL 26.7） | **调度层**：线程池内第 N+1 个组 | 不参与 MTL（`configured_max_transactions_limit_per_group` 返回 0）；有独立线程 |
+| **admin_port**（MySQL 8.0.14+ / Percona） | **接入层**：独立监听端口 | **共享 `connection_count`、豁免上限**：`check_and_incr_conn_count(is_admin_connection=true)` 跳过 `connection_count > max_connections`，但仍 `++` 计数 |
+| **extra_port + extra_max_connections**（MariaDB） | 接入层 + **独立配额变量** | 独立变量（"The number of connections on extra-port"），不是 `max_connections` |
+
+进 admin 组有两条路：`admin_port` 进来的直接进；普通端口但持有 `TP_CONNECTION_ADMIN` 的，建完 THD 后重新分配（`thd_pool_add_connection`）。
 > 特权连接还**不受 `thread_pool_transaction_delay` 限制**。
 > `tp_thread_group_stats` 返回 17 行时（16 组 + 1），**Admin 组统计在最后一行**。
 
@@ -1997,6 +2041,86 @@ if (my_tp_group->time_of_last_longrunning_trxs_check < gt) {   // 降半以下 +
 ```
 
 **背压 + 滞回**：挂起阈值 `txnlim`，恢复阈值 `txnlim/2` + grace period，防抖动。意义是让少数慢长事务不至于把短事务全部堵死。
+
+##### ★ `time_of_last_longrunning_trxs_check` 与 `gt`：一个时间戳承载两种语义
+
+这段代码最容易误读的地方，是它把**"是否挂起"**和**"最后一次超标是哪一刻"**压在了同一个字段上：
+
+```cpp
+static bool is_mtl_suspended(const tp_group_t *g) {
+  return g->time_of_last_longrunning_trxs_check > BEGINNING_OF_EPOCH;  // ① 状态位
+}
+...
+my_tp_group->time_of_last_longrunning_trxs_check = now;                // ② 挂起 + 记时刻
+...
+my_tp_group->time_of_last_longrunning_trxs_check = BEGINNING_OF_EPOCH; // ③ 恢复
+```
+
+| 字段值 | 含义 |
+|---|---|
+| `== BEGINNING_OF_EPOCH` | **未挂起**（MTL 正常生效） |
+| `>  BEGINNING_OF_EPOCH` | **已挂起**，且值 = **最后一次"长事务数仍然超标"的时刻** |
+
+四个时间量：
+
+| 变量 | 来源 | 含义 |
+|---|---|---|
+| `stall_check_timpt` | 本次唤醒时刻 | now |
+| `lrci = longrun_check_interval()` | `longrun_trx_limit / 2`（默认 1000ms） | 两次检查的最小间隔 |
+| `time_of_next_longrun_check` | 上次检查 + `lrci` | 下次允许检查的时刻 |
+| `gt = stall_check_timpt - longrun_grace_period()` | 调用点计算 | **grace 门槛** = `now - grace` |
+
+每次检查只做一件事：数"attached 超过 `longrun_trx_limit` 的线程数"`longrunning`，然后走状态机：
+
+```
+未挂起：
+  longrunning >= txnlim     → 挂起，time_of_last = now
+  否则                       → 不动
+已挂起：
+  longrunning >  txnlim/2   → 仍然超标，time_of_last = now（★ 刷新计时器）
+  longrunning <= txnlim/2   → 检查 time_of_last < gt ? 是 → 恢复；否 → 继续等
+```
+
+**`time_of_last < gt` 等价于 `now - time_of_last > grace`**，即：
+
+> "从最后一次观察到超标到现在，已经超过了 grace 时长"——**长事务数已连续 grace 时长保持在一半以下**。
+
+**为什么必须这样（而不是一降到一半就恢复）**：`time_of_last` 只在"超标"时刷新。grace 窗口内任意一次检查又发现超标，它就被推到那一刻，`< gt` 不成立，恢复被推迟——这就是**去抖**。
+
+**数字例子**（`txnlim=10`、`longrun_trx_limit=2000ms` → `grace=30s`、`lrci=1s`）：
+
+| 时刻 | longrunning | 判定 | `time_of_last` |
+|---|---|---|---|
+| T0 | 10 | `>=10` → 挂起 | T0 |
+| T0+1s | 8 | `>5` → 维持，刷新 | T0+1 |
+| T0+2s | 6 | `>5` → 维持，刷新 | T0+2 |
+| T0+3s | 5 | `<=5`，但 `T0+2 < T0+3-30s`？否 | 不变 |
+| T0+32s | 5 | `gt=T0+2`，`T0+2 < T0+2`？边界不成立 | 不变 |
+| T0+33s | 5 | `gt=T0+3`，`T0+2 < T0+3`？**是 → 恢复** | `BEGINNING_OF_EPOCH` |
+
+即：**从最后一次超标（T0+2）起算满 30 秒才恢复**，而不是从"降到一半"（T0+3）起算。
+
+**为什么用 `gt = now - grace` 而不是直接算差值**：检查是离散的（每 `lrci` 一次），把门槛预先算成时间点，比较退化为一次 `<`，不必每次做减法；也避免两次检查之间时间戳抖动带来的边界问题。
+
+#### 6.4 MTL 与 innodb_thread_concurrency：同源不同层
+
+两者都是"限并发进入资源域的实体数 + 超额排队"，但**层次和代价完全不同**：
+
+| 维度 | MTL（线程池） | `innodb_thread_concurrency` |
+|---|---|---|
+| 限什么 | 并发**事务**数 `trxn_threads` | 并发**进入 InnoDB 的执行流** `srv_conc.n_active` |
+| 在哪一层 | **调度层**（worker 尚未执行） | **引擎入口**（线程已执行，卡在 handler 边界） |
+| 计数对象 | `tp_process_event` 里 `trxn_threads++`（scope_guard 配对 `--`） | `srv_conc_enter_innodb_with_atomics(trx_t*)` 按 `trx` 申请 ticket |
+| 超额行为 | 请求留在队列，标 `WAITING_FOR_CREDIT`，**不占 worker、不占栈** | `std::this_thread::sleep_for(srv_thread_sleep_delay)` 自旋重试，**占着线程** |
+| 是否省资源 | ✅ 省线程/栈/内存 | ❌ 线程仍在，只是不进 InnoDB |
+| 默认 | 0（关闭） | 0（关闭） |
+| 递进方式 | 严格队列（`queued_queries`/`queued_trans`） | 自适应 sleep（`srv_thread_sleep_delay`） |
+
+**一句话**：`innodb_thread_concurrency` 是"**进了门再在过道里排队**"，MTL 是"**门口就不让进，先去候车室**"。
+
+**两者的接缝**：InnoDB 等票时会 `thd_wait_begin(trx->mysql_thd, THD_WAIT_USER_LOCK)` 上报（`srv0conc.cc`），经 `Connection_handler_manager::event_functions` 转到线程池的 `tp_wait_begin` → `dec_active_threads` 归还 credit。所以即使是**引擎内部的等待**，线程池也能感知并放行别的查询，不必等 60ms 的 stall 检测。
+
+**为什么 InnoDB 能按 `trx_t` 计数**：`trx_t` 是 InnoDB 私有类型（`trx0trx.h`），SQL 层没有。InnoDB 通过 `thd_to_trx(thd)` 从 `THD::ha_data[innodb_slot].ha_ptr → innodb_session_t::m_trx` 取到自己的事务对象，再在 handler 入口（`index_read`/`rnd_next` 等）调用 `srv_conc_enter_innodb`。不是"SQL 层拦 trx_t"，而是"InnoDB 在自己的边界上用自己对象做准入"。
 
 ### 七、stall 检测与引擎协同
 
@@ -3162,6 +3286,21 @@ Plugin_connection_handler  ──持有──►  Connection_handler_functions (
 ---
 
 ## 可观测性
+
+### 线程池下的三个 Threads_* 怎么读
+
+| 变量 | 存储 | 更新点 | 与线程模型的关系 |
+|---|---|---|---|
+| `Threads_connected` | `Connection_handler_manager::connection_count`（全局 mutex 保护的 ulong） | `check_and_incr_conn_count()` 里 `++`、`dec_connection_count()` 里 `--` | **无关**，两种模型同一口径 |
+| `Threads_running` | `Global_THD_manager::atomic_num_thread_running`（atomic） | `dispatch_command()` 进入 `inc_thread_running()`、退出 `dec_thread_running()` | **无关**，同一口径 |
+| `Threads_cached` | `Per_thread_connection_handler::blocked_pthread_count` | 线程回池 +1、被取走 -1 | **Per_thread 专有**；线程池下无缓存线程，恒 0 |
+
+两个容易误读的点：
+
+1. **`Threads_running` ≠ CPU 忙**。它统计"正在 `dispatch_command` 里"的 THD，**等行锁、等 MDL、等 IO 的也在内**；只有 `Sleep`（阻塞在 socket read）不算。
+2. **线程池下 `Threads_connected` 会高于实际执行数**。被 accept 但还没拿到 credit 的连接仍计入 `connection_count`（`check_and_incr_conn_count` 在 accept 时就 `++`），所以它反映"已建立连接"，不是"正在跑"。
+
+线程池场景的典型形态：`connected` 高（长连接 + 排队）、`running` 有硬上界（受 `trxn_threads`/`max_active_threads` 约束）、`cached` 为 0。
 
 ### 系统变量
 

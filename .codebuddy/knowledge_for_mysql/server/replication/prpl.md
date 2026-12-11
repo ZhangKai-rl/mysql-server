@@ -2298,6 +2298,110 @@ for (auto rec : records) {
 > `typedef std::map<uint64, int64> Writeset_history; Writeset_history m_writeset_history;`
 > ——注意是 **`std::map`（红黑树，有序）而非 `unordered_map`**，主键/唯一键/外键三类 PKE 的 hash **全部混在同一张表**里。"三个 hash"若指三类 PKE 串（PK/UK、多值元素、FK 引用）则属实，但它们只是 PKE 的分类，不是分类存储。hash 算法三选一：`MURMUR32` / `XXHASH64`（默认）/ `OFF`。
 
+##### `add_pke` 的完整实现（逐段）
+
+> 调用点：`binlog_log_row` 里对 INSERT 的后镜像 / UPDATE 的前后镜像 / DELETE 的前镜像各调一次。
+
+```cpp
+bool add_pke(TABLE *table, THD *thd, const uchar *record) {
+  Rpl_transaction_write_set_ctx *ws_ctx =
+      thd->get_transaction()->get_transaction_write_set_ctx();
+  bool writeset_hashes_added = false;
+
+  if (table->key_info && (table->s->primary_key < MAX_KEY)) {   // ① 无主键表整个跳过
+    const ptrdiff_t ptrdiff = record - table->record[0];        // ② record[0] 还是 record[1]
+    std::string pke_schema_table;
+    pke_schema_table.append(HASH_STRING_SEPARATOR);
+    pke_schema_table.append(table->s->db.str, table->s->db.length);
+    pke_schema_table.append(HASH_STRING_SEPARATOR);
+    pke_schema_table.append(std::to_string(table->s->db.length));
+    pke_schema_table.append(table->s->table_name.str, table->s->table_name.length);
+    pke_schema_table.append(HASH_STRING_SEPARATOR);
+    pke_schema_table.append(std::to_string(table->s->table_name.length));
+
+    std::string pke;
+    for (uint key_number = 0; key_number < table->s->keys; key_number++) {
+      if (!((table->key_info[key_number].flags & (HA_NOSAME)) == HA_NOSAME))
+        continue;                                               // ③ 只处理唯一索引
+
+      enum pke_mode_e { STANDARD_PKE = 1, NO_PARTIAL_KEYS_PKE = 2, END = 3 };
+      bool old_pke_needed = false;
+      uint pke_mode = pke_mode_e::STANDARD_PKE;
+
+      while (pke_mode != pke_mode_e::END) {                      // ④ 前缀索引可能要算两遍
+        pke.clear();
+        pke.append(table->key_info[key_number].name);
+        pke.append(pke_schema_table);                            // PKE 前缀 = 索引名 + 库表名(含长度)
+
+        uint i = 0;
+        Field *mv_field = nullptr;
+        for (; i < table->key_info[key_number].user_defined_key_parts; i++) {
+          int index = table->key_info[key_number].key_part[i].fieldnr;
+          Field *field = table->field[index - 1];
+
+          if (field->is_null(ptrdiff)) break;                    // ⑥ 任一 part 为 NULL → 放弃该键
+          if (field->is_array()) { mv_field = field; continue; } // ⑤ 多值 part：稍后单独处理
+
+          field->move_field_offset(ptrdiff);                     // ⑦ 把字段指针切到目标记录
+          const CHARSET_INFO *cs = field->charset();
+          size_t key_length = table->key_info[key_number].key_part[i].length;
+          size_t max_length = cs->coll->strnxfrmlen(cs, key_length);
+
+          if (pke_mode == pke_mode_e::STANDARD_PKE) {
+            std::unique_ptr<uchar[]> pk_value(new uchar[max_length + 1]());
+            /* convert to normalized string and store so that it can be
+               sorted using binary comparison functions like memcmp. */
+            size_t length = field->make_sort_key(pk_value.get(), max_length,
+                                                 key_length / cs->mbmaxlen);
+            pk_value[length] = 0;
+            pke.append(pointer_cast<char *>(pk_value.get()), length);
+            pke.append(HASH_STRING_SEPARATOR);
+            pke.append(std::to_string(length));
+          }
+          if (pke_mode == pke_mode_e::STANDARD_PKE && max_length != pack_length)
+            old_pke_needed = true;                               // ⑫ 前缀索引 → 还要算旧 PKE
+          field->move_field_offset(-ptrdiff);                    // ⑨ 还原
+        }
+
+        if (i == table->key_info[key_number].user_defined_key_parts) {  // ⑩ 所有 part 有效
+          if (mv_field) {
+            mv_field->move_field_offset(ptrdiff);
+            if (generate_mv_hash_pke(pke, thd)) return true;      // 多值：数组每个元素一个 PKE
+            mv_field->move_field_offset(-ptrdiff);
+          } else {
+            if (generate_hash_pke(pke, thd)) return true;         // ⑪ XXHASH64 → ctx
+          }
+          writeset_hashes_added = true;
+        }
+        if (pke_mode == pke_mode_e::STANDARD_PKE && old_pke_needed)
+          pke_mode = pke_mode_e::NO_PARTIAL_KEYS_PKE;
+        else
+          pke_mode = pke_mode_e::END;
+      }
+    }
+    /* Foreign keys handling：父表被引用的唯一键也要入 PKE（⑬） */
+    if (!(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS) &&
+        table->s->foreign_keys > 0) { ... }
+  }
+  ...
+}
+```
+
+十三个要点（就近解释）：
+
+1. **① `primary_key < MAX_KEY`**：无主键表**整个跳过**——不是"没唯一键"，是连主键都没有的表不产生 PKE（`has_missing_keys` 由此标记，WRITESET 对它回退 COMMIT_ORDER）。
+2. **② `ptrdiff = record - table->record[0]`**：调用方可能传 `record[0]` 或 `record[1]`（UPDATE 的 before/after），字段访问要按这个偏移切换。
+3. **③ 只处理唯一索引**（`HA_NOSAME`）：PKE 是"能唯一定位这一行的标识"，普通索引不唯一、无法用于冲突检测。
+4. **④ 两遍模式**（`STANDARD_PKE` → 可能 `NO_PARTIAL_KEYS_PKE`）：**前缀索引的跨版本兼容**——老成员用"整个字段"的 PKE、新成员用"前缀"的 PKE，为让两代成员都能检测冲突，**两套都发**（源码注释：9.0 移除旧的）。
+5. **⑤ 多值索引**：`field->is_array()` 的 part 先跳过，后面用 `generate_mv_hash_pke` **对数组每个元素各生成一个 PKE**（一行可产生多个 hash）。
+6. **⑥ 任一 part 为 NULL → break**：NULL 不与任何值冲突（源码注释的例子：`UNIQUE(j,k)` 的 `(2,NULL)` 两行合法）。
+7. **⑦ `move_field_offset(ptrdiff)`**：临时把字段指针切到目标记录，算完 `-ptrdiff` 还原——**不为两条记录各建一套 `Field`**。
+8. **⑧ `make_sort_key`**：把值转成**归一化排序键**（collation 感知），这样不同字符集/排序规则下的"相等"才能被 memcmp 正确判定——PKE 是字符串拼接后 hash，必须先归一化。
+9. **⑩ 所有 part 都有效才生成**：任何一个 part 为 NULL 就 `i != 总 part 数`，整个键跳过。
+10. **⑪ `generate_hash_pke`**：对拼接好的 PKE 字符串做 **XXHASH64**，再 `ws_ctx->add_write_set(hash)` 入 `std::vector<uint64>`。
+11. **⑫ `old_pke_needed`**：只在 `max_length != pack_length`（前缀索引）时置位，触发第二遍。
+12. **⑬ 外键**：父表被引用的唯一键也加入 PKE——`DELETE` 父表行会级联影响子表，冲突检测必须覆盖。
+
 ##### 降级逻辑（何时退回 COMMIT_ORDER）
 
 | 触发条件 | 效果 |

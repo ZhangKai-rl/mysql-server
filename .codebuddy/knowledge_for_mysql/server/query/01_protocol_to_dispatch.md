@@ -2725,6 +2725,83 @@ static bool init_param_array(THD *thd, Prepared_statement *stmt) {
 ```
 > ⚠️ THD 里的 PS 容器成员名是 **`stmt_map`**（`sql_class.h:1268`）。
 
+### 往返模型：COM_STMT_* 三条命令 vs COM_QUERY 一条，以及驱动的 interpolateParams
+
+#### 命令级往返
+
+| 命令 | 请求载荷 | 服务端响应 |
+| --- | --- | --- |
+| `COM_STMT_PREPARE` | SQL 文本（含 `?`） | OK 头（`statement_id` / `num_columns` / `num_params` / `warning_count`）+ 参数定义块 + `[EOF]` + 列定义块 + `[EOF]` |
+| `COM_STMT_EXECUTE` | `stmt_id` + flags + `iteration_count` + NULL bitmap + `new_params_bound_flag` + 类型数组 + 值数组 | OK 或结果集（**二进制协议**行） |
+| `COM_STMT_CLOSE` | 仅 `stmt_id` | **无任何包** |
+
+`COM_STMT_CLOSE` 无响应是协议规定，服务端两处代码互相印证：`dispatch_command` 的 `case COM_STMT_CLOSE` 先 `thd->get_stmt_da()->disable_status()`（抑制 OK 包），`mysqld_stmt_close()` 只做 `MYSQL_DESTROY_PS` + `deallocate`（`sql/sql_prepare.cc`）；同文件上方注释写明 "COM_STMT_CLOSE and COM_STMT_SEND_LONG_DATA don't return anything"。所以默认路径是 **3 条命令、2 次等回复**（CLOSE 发完即忘），客户端省掉的正是"第三条命令的一次 RTT"。
+
+#### go-sql-driver 的默认路径与 ErrSkip 降级
+
+`database/sql` 的 `db.Query/Exec` 带 args 时先尝试 `driver.Queryer/QueryerContext`（`Exec` 对应 `Execer/ExecerContext`）。go-sql-driver 在 `InterpolateParams=false` 时**直接返回 `driver.ErrSkip`**：
+
+```go
+// connection.go: query()
+if len(args) != 0 {
+  if !mc.cfg.InterpolateParams {
+    return nil, driver.ErrSkip          // ★ 交给 database/sql 回退到真 PS
+  }
+  prepared, err := mc.interpolateParams(query, args)
+  ...
+}
+```
+
+标准库 `queryDC`/`execDC`（`database/sql/sql.go`）见 `ErrSkip` 就 fallback：
+
+```go
+resi, err = ctxDriverQuery(...)
+if err != driver.ErrSkip { ... }
+si, err = ctxDriverPrepare(ctx, dc.ci, query)   // ★ COM_STMT_PREPARE
+...
+rows, err := rowsiFromStatement(ctx, dc.ci, ds, args...)  // EXECUTE
+defer ds.Close()                                          // CLOSE（无响应）
+```
+
+关键结论：**默认路径每次调用都"现建现毁"一个 server 端 PS**，驱动的连接池只复用连接、不复用 statement；只有显式 `db.Prepare`（`driver.Conn.PrepareContext`）才让 `mysqlStmt` 跨调用存活。
+
+#### interpolateParams=true：客户端拼接
+
+`interpolateParams()`（`connection.go:239`）是纯文本替换，不经过任何服务端 PS：
+
+1. `strings.Count(query, "?") != len(args)` → `ErrSkip`（`?` 个数必须严格相等）
+2. 逐字节扫描 `?` 并追加转义后的字面量，**不理解 SQL 词法**（字符串/注释里的 `?` 一视同仁）
+3. 类型分支：`nil→NULL`、`int64→strconv.AppendInt`、`uint64→AppendUint`、`float64→AppendFloat(...,'g',-1,64)`、`bool→1/0`、`time.Time→'...'`（零值 `'0000-00-00'`）、`[]byte→_binary'...'`、`string→'...'`、`json.RawMessage` 特殊处理；其余类型 → `ErrSkip`
+4. 转义按服务端 `statusNoBackslashEscapes` 二选一：`escapeStringBackslash`（默认）或 `escapeStringQuotes`（`NO_BACKSLASH_ESCAPES`）
+5. 拼接结果 `len(buf)+4 > maxAllowedPacket` → `ErrSkip`；任何 `ErrSkip` 都由标准库回退真 PS
+
+成功后只发一条 `writeCommandPacketStr(comQuery, query)`，结果集走 `textRows`（**文本协议**）而非 `binaryRows`。
+
+DSN 层还有一道防线：`collation` 属于 unsafe 集合（gbk/big5/sjis 等）时 `interpolateParams=true` 直接解析失败（`errInvalidDSNUnsafeCollation`，`dsn.go:31`）——这些多字节字符集里 `0x5C` 可能是字符第二字节，反斜杠转义不可靠。
+
+#### 两条路径的语义差异
+
+| | 默认（真 PS） | interpolateParams |
+| --- | --- | --- |
+| 网络消息 | PREPARE / EXECUTE / CLOSE | 1 × COM_QUERY |
+| 结果集协议 | binary（`Protocol_binary`，整数/浮点/时间直接二进制解码） | text（`Protocol_classic`，驱动按列类型解析字符串） |
+| 解析 | PREPARE 一次，EXECUTE 复用 `m_lex` | 每次执行重新 `parse_sql` |
+| 参数类型 | 驱动声明的二进制类型（signed/unsigned 精确） | 字面量文本，服务端推断 |
+| 大字段 | `COM_STMT_SEND_LONG_DATA` 流式发送 | 受 `max_allowed_packet` 限制，超限降级 |
+| 服务端游标 | `CURSOR_TYPE_READ_ONLY` + `COM_STMT_FETCH` | 不支持 |
+| 注入面 | 无 | 依赖驱动转义 + 字符集 |
+| multiStatements | `?` 只能出现在第一条语句 | 拼接后是纯文本，可绕过该限制 |
+
+注意 8.0 的 PS **没有 plan cache**：每次 EXECUTE 仍重新 optimize（只是跳过 parse/resolve 的固定部分），所以 interpolate 省下的服务端成本主要是"一次 parse + 一次元数据往返"，在局域网内差异小，**高 RTT 链路上才是量级差别**。
+
+#### 与 MySQL C API 的对照
+
+- `mysql_stmt_prepare` → `COM_STMT_PREPARE`；`mysql_stmt_execute` → `COM_STMT_EXECUTE`；`mysql_stmt_close` → `COM_STMT_CLOSE`（同样发完即忘）
+- `mysql_real_query` / `mysql_query` → `COM_QUERY`，即 interpolateParams 的等价物
+- 差异：C API 的 `MYSQL_STMT` 是显式可复用对象，支持 `mysql_stmt_send_long_data` 与游标；驱动的 interpolate 只是"伪 prepared"，省往返但不省 parse、不提供这些能力
+
+工程结论：OLTP 点查 + 跨机房/高 RTT → 开；大结果集、大 blob、需要显式 PS 复用或游标 → 保持默认或直接用 `db.Prepare`。
+
 ---
 
 ## 十、插件介入点：审计与查询改写

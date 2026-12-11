@@ -52,6 +52,8 @@
 | [field.md](server/field.md) | 列：`Field` 类继承树与类型系统、`store` ↔ `val_*` 值协议、行缓冲存储布局、与 Item/TABLE/handler/DD 的接缝 |
 | [table.md](server/table.md) | 表：DD → `TABLE_SHARE` → `TABLE` → `Table_ref` 四层表示、表缓存与通用操作 |
 | [handler.md](server/handler.md) | server ↔ 存储引擎分界面：handler/handlerton 分层 |
+| [client_api.md](server/client_api.md) | 客户端库 libmysqlclient：VIO/NET 复用、连接与认证状态机、文本/二进制两套 API、store/use 两种结果集、异步接口 |
+| [mysql_cli.md](server/mysql_cli.md) | 命令行客户端 `client/mysql.cc`：输入组织与语句切分、内置命令分派、结果渲染、Ctrl-C 与重连 |
 | [lifecycle/](server/lifecycle/) | 服务器生命周期 3 篇：initialize / startup / shutdown |
 | [auth/](server/auth/) | 认证与授权：authentication / authorization / account_management（导航见 [`auth/README.md`](server/auth/README.md)） |
 | [replication/](server/replication/) | 复制：binlog 格式与组提交、GTID、MTS 并行复制、从库线程与 relay log、半同步；工具篇 [`mysqlbinlog.md`](server/replication/mysqlbinlog.md) |
@@ -117,6 +119,7 @@
 | [queue.md](infra/structure/queue.md) | 队列 | 有界 MPMC 队列两种裁剪（server vs InnoDB） |
 | [counter.md](infra/structure/counter.md) | 计数器 | 分片计数器两代（`ib_counter_t` vs `Counter::Shards`） |
 | [link_buf.md](infra/structure/link_buf.md) | 链缓冲 | `Link_buf` 无锁环形链缓冲 |
+| [bitmap.md](infra/structure/bitmap.md) | 位图 | `MY_BITMAP`：视图而非容器（外部缓冲 + 指针）、`uint32` 字 + 末字掩码（`last_word_mask` 用一次 `\|` 消除边界分支）、就地集合运算；`TABLE::read_set` / `write_set` 等列位图的底座 |
 | [data_repr.md](infra/structure/data_repr.md) | 行数据表示 | 一行数据在 server → handler → InnoDB 各层的表示链路 |
 
 **锁与同步（lock/）**

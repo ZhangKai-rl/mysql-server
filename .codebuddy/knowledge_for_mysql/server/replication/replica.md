@@ -668,6 +668,323 @@ mysql_mutex_unlock(&rli->run_lock);
 
 这是复制线程退出的经典竞态：STOP REPLICA 的等待者在 `stop_cond` 上，被唤醒后会检查 `slave_running==0` 然后可能释放 `mi`/`rli`。若先 unlock 后 broadcast，等待者在 broadcast 前拿到锁、看到旧状态、提前释放结构——因此**广播必须发生在锁内**（等待者醒来时锁还在，结构必然存活）。
 
+### ★ 行事件的"找行"：无主键表为什么回放极慢
+
+> 生产上"无主键大表 → 从库延迟"的链路，根就在这一节。
+
+RBR 的 `UPDATE_ROWS` / `DELETE_ROWS` 事件只有**行镜像**（before image），没有物理位置。从库必须先用 BI 在表里**找到那一行**才能修改。
+
+#### 1. 决策：有没有键
+
+`Rows_log_event::decide_row_lookup_algorithm_and_key()`（`sql/log_event.cc`）的注释给了决策表（I=INDEX_SCAN、T=TABLE_SCAN、H=HASH_SCAN，默认 `INDEX_SCAN,HASH_SCAN`）：
+
+```
+| Index\Option | I , T , H | I, T | I, H | T, H |
+| PK / UK      | I         | I    | I    | Hi   |
+| K            | Hi        | I    | Hi   | Hi   |
+| No Index     | Ht        | T    | Ht   | Ht   |
+```
+
+函数主体（删去日志）：
+
+```cpp
+void Rows_log_event::decide_row_lookup_algorithm_and_key() {
+  this->m_rows_lookup_algorithm = ROW_LOOKUP_NOT_NEEDED;
+  this->m_key_index = MAX_KEY;
+
+  if (event_type == binary_log::WRITE_ROWS_EVENT) return;   // 插入：不需要找行
+
+  if (!(slave_rows_search_algorithms_options & SLAVE_ROWS_INDEX_SCAN))
+    goto TABLE_OR_INDEX_HASH_SCAN;
+
+  /* PK or UK => use LOOKUP_INDEX_SCAN */
+  this->m_key_index =
+      search_key_in_table(table, cols, (PRI_KEY_FLAG | UNIQUE_KEY_FLAG));
+  if (this->m_key_index != MAX_KEY) {
+    this->m_rows_lookup_algorithm = ROW_LOOKUP_INDEX_SCAN;
+    goto end;
+  }
+
+TABLE_OR_INDEX_HASH_SCAN:
+  if (!(slave_rows_search_algorithms_options & SLAVE_ROWS_HASH_SCAN) ||
+      (table->file->ha_table_flags() & HA_READ_OUT_OF_SYNC))
+    goto TABLE_OR_INDEX_FULL_SCAN;
+
+  /* 再找普通索引，能找到就用"索引 + hash"缩小范围 */
+  this->m_key_index = search_key_in_table(
+      table, cols, (PRI_KEY_FLAG | UNIQUE_KEY_FLAG | MULTIPLE_KEY_FLAG));
+  this->m_rows_lookup_algorithm = ROW_LOOKUP_HASH_SCAN;
+  ...
+  goto end;
+
+TABLE_OR_INDEX_FULL_SCAN:
+  this->m_key_index = MAX_KEY;
+  ...
+}
+```
+
+★ **关键在 `m_key_index`**：它决定"扫索引"还是"扫全表"。**无任何索引时 `search_key_in_table()` 返回 `MAX_KEY`**，于是虽然算法名是 `HASH_SCAN`，底层仍是全表扫描——这就是 `Ht` 的含义：**HASH_SCAN 只优化"比对"，不优化"定位"**。
+
+#### 2. 定位：`open_record_scan` / `next_record_scan`
+
+```cpp
+int Rows_log_event::open_record_scan() {
+  if (m_key_index < MAX_KEY) {                      // 有键 → 索引扫描
+    if (m_rows_lookup_algorithm == ROW_LOOKUP_HASH_SCAN) {
+      m_itr = m_distinct_keys.begin();              // HASH_SCAN：多个 BI 共享键时只定位一次
+      m_key = *m_itr;
+      m_itr++;
+    } else {
+      key_copy(m_key, m_table->record[0], m_key_info, 0);   // INDEX_SCAN：当前 BI 的键
+    }
+    ...
+    table->file->ha_index_init(m_key_index, false);
+  } else {
+    table->file->ha_rnd_init(true);                 // ★ 无键 → 全表扫描
+  }
+}
+
+int Rows_log_event::next_record_scan(bool first_read) {
+  if (m_key_index >= MAX_KEY)
+    error = table->file->ha_rnd_next(table->record[0]);   // ★ 全表：逐行 rnd_next
+  else {
+    ...
+    if (!first_read) {
+      error = table->file->ha_index_next_same(            // 同键下一条
+          table->record[0], m_key, m_key_info->key_length);
+      if (m_rows_lookup_algorithm == ROW_LOOKUP_HASH_SCAN && error) {
+        if (m_itr != m_distinct_keys.end()) {             // 本键扫完 → 换下一个 distinct key
+          m_key = *m_itr;
+          m_itr++;
+          first_read = true;
+        } else
+          error = HA_ERR_KEY_NOT_FOUND;
+      }
+    }
+    if (first_read)
+      error = table->file->ha_index_read_map(             // 定位到键
+          table->record[0], m_key, HA_WHOLE_KEY, HA_READ_KEY_EXACT);
+  }
+}
+```
+
+★ 无键时每一次 `next_record_scan` 都是一次 `ha_rnd_next`（引擎往返读下一行）——**全表行数 = 引擎调用次数**，这是大表慢的直接来源。有键时是 `ha_index_read_map` + `ha_index_next_same`，且 `m_distinct_keys` 能把"多个 BI 同键"合并成一次定位。
+
+#### 3. 比对：`Hash_slave_rows`（CRC32 + unordered_multimap）
+
+```cpp
+bool Hash_slave_rows::put(TABLE *table, MY_BITMAP *cols, HASH_ROW_ENTRY *entry) {
+  /* Skip blobs and BIT fields from key calculation.
+     Handle X bits. Handle nulled fields. Handled fields not signaled. */
+  preamble->hash_value = make_hash_key(table, cols);
+  m_hash.emplace(preamble->hash_value,
+                 unique_ptr<HASH_ROW_ENTRY, hash_slave_rows_free_entry>(entry));
+  return false;
+}
+
+HASH_ROW_ENTRY *Hash_slave_rows::get(TABLE *table, MY_BITMAP *cols) {
+  uint key = make_hash_key(table, cols);
+  const auto it = m_hash.find(key);
+  if (it != m_hash.end()) {
+    HASH_ROW_ENTRY *entry = it->second.get();
+    entry->preamble->search_state = it;      // 记下位置，供碰撞时 next() 遍历同键 entry
+    entry->preamble->is_search_state_inited = true;
+    return entry;
+  }
+  return nullptr;
+}
+
+bool Hash_slave_rows::next(HASH_ROW_ENTRY **entry) {
+  ...
+  const auto it = std::next(preamble->search_state);   // ★ 同 key 的下一个 entry
+  ...
+}
+```
+
+`make_hash_key` 是 **CRC32**：
+
+```cpp
+uint Hash_slave_rows::make_hash_key(TABLE *table, MY_BITMAP *cols) {
+  ha_checksum crc = 0L;
+  ...
+  /* 只有 BI 覆盖了全部字段时，null 位图才参与 hash */
+  if (bitmap_is_set_all(cols) && cols->n_bits == table->s->fields)
+    crc = checksum_crc32(crc, table->null_flags, table->s->null_bytes);
+
+  for (Field **ptr = table->field;
+       *ptr && ((*ptr)->field_index() < cols->n_bits); ptr++) {
+    Field *f = (*ptr);
+    if (bitmap_is_set(cols, f->field_index()) &&
+        !f->is_virtual_gcol() &&      // 虚拟生成列不参与
+        !f->is_null()) {
+      switch (f->type()) {
+        case MYSQL_TYPE_BLOB:
+        case MYSQL_TYPE_VARCHAR:
+        case MYSQL_TYPE_GEOMETRY:
+        case MYSQL_TYPE_JSON:
+        case MYSQL_TYPE_BIT: {
+          String tmp;
+          f->val_str(&tmp);           // 这些类型的 field 里存的是指针 → 先转成字符串
+          crc = checksum_crc32(crc, pointer_cast<const uchar *>(tmp.ptr()),
+                               tmp.length());
+          break;
+        }
+        default:
+          crc = checksum_crc32(crc, f->field_ptr(), f->data_length());
+          break;
+      }
+    }
+  }
+  ...
+  return crc;   // 32 位 CRC32
+}
+```
+
+三个要点：
+
+1. **hash 是 32 位 CRC32**，不是行内容的完整指纹 → **必然碰撞**；所以 `m_hash` 是 `unordered_multimap`（同 key 可多个 entry），`get` 之后要 `next()` 逐个 `std::next` 遍历；
+2. ★ **注释与实现不一致（以代码为准）**：`put` 上方的注释写 "Skip blobs and BIT fields from key calculation"，但 `make_hash_key` 的实际实现是**把 BLOB / VARCHAR / JSON / GEOMETRY / BIT 用 `val_str()` 转成字符串参与 CRC**（因为这些类型的 field 内部存的是指针）。注释是历史遗留，**不要把"跳过 BLOB"当事实**；
+3. **只有 BI 覆盖全部列时 null 位图才进 hash**（`bitmap_is_set_all`）——`binlog_row_image=MINIMAL` 下位图不全，null 位图不参与；虚拟生成列不参与、NULL 字段不参与。
+
+#### 4. 精确比较：`record_compare`
+
+```cpp
+static bool record_compare(TABLE *table, MY_BITMAP *cols) {
+  ...
+  /**
+    Compare full record only if:
+    - there are no blob fields (otherwise we would also need
+      to compare blobs contents as well);
+    - there are no varchar fields (otherwise we would also need
+      to compare varchar contents as well);
+    - there are no null fields, otherwise NULLed fields
+      contents (i.e., the don't care bytes) may show arbitrary
+      values, depending on how each engine handles internally.
+    - if all the bitmap is set (both are full rows)
+    */
+  if ((table->s->blob_fields + table->s->varchar_fields +
+       table->s->null_fields) == 0 &&
+      bitmap_is_set_all(cols)) {
+    result = cmp_record(table, record[1]);        // 快速路径：整行字节比较
+  }
+  /* Fallback to field-by-field comparison */
+  else {
+    for (Field **ptr = table->field;
+         *ptr && ((*ptr)->field_index() < cols->n_bits) && !result; ptr++) {
+      Field *field = *ptr;
+      if (bitmap_is_set(cols, field->field_index()) &&
+          !field->is_virtual_gcol()) {
+        if (field->is_null() != field->is_null_in_record(table->record[1]))
+          result = true;                          // null 位不同
+        else if (!field->is_null())
+          result = field->cmp_binary_offset(table->s->rec_buff_length);
+      }
+    }
+  }
+}
+```
+
+★ **两条路径的代价差一个数量级**：只有"无 BLOB/VARCHAR/NULL 且位图全覆盖"时才能走 `cmp_record`（**整行 memcmp**）；否则逐字段比较（O(字段数)，每字段一次 `cmp_binary_offset`）。
+
+推论：**无主键 + 含 BLOB/VARCHAR 的大表**是最坏的组合——回放代价 = "每个 event 一次全表扫描 × 每行一次逐字段比较"，而且 hash 碰撞时还要对每个同 key 候选重复这一遍。
+
+#### 5. ★ 放大点：HASH_SCAN 是 per event，不是 per transaction
+
+`do_before_row_operations` / `do_after_row_operations` 是**每个 row event 各调一次**的：
+
+```cpp
+int Delete_rows_log_event::do_before_row_operations(const Relay_log_info *) {
+  ...
+  error = row_operations_scan_and_key_setup();    // HASH_SCAN → m_hash.init()
+  return error;
+}
+int Delete_rows_log_event::do_after_row_operations(const Relay_log_info *, int error) {
+  error = row_operations_scan_and_key_teardown(error);   // m_hash.deinit()
+  return error;
+}
+```
+
+而 `do_scan_and_update` 的注释是：
+
+> `Scan the table only once and compare against entries in hash.`
+
+★ 这里的 **"once" 是"一个 event 扫一次表"**，不是"整个事务扫一次"。所以：
+
+- 一个 row event = 一次 `ha_rnd_init` + 表行数 次 `ha_rnd_next`；
+- 大事务产生多个 row event → **O(event 数 × 表页数)**；
+- 每个 event 还要建/毁一次 hash（`m_hash.init()` / `deinit()`）。
+
+为什么不能跨 event 累积 hash 只扫一遍：一个 event 的 BI 数量受 `binlog_row_event_max_size` / `max_allowed_packet` 限制；把整个事务的 BI 都驻留内存建 hash，大事务下内存不可行——**内存与扫描次数的取舍**，MySQL 选了"多扫表、少占内存"。
+
+#### 6. 时序图
+
+```mermaid
+sequenceDiagram
+    participant IO as IO thread
+    participant RL as Relay log
+    participant SQL as SQL thread
+    participant T as 目标表（无索引）
+    IO->>RL: 写入 row event 1..N（大事务）
+    loop 每个 row event（per event）
+        SQL->>SQL: m_hash.init()
+        SQL->>RL: 解包本 event 的 BI
+        loop 本 event 的每一行
+            SQL->>SQL: make_hash_key(CRC32) → m_hash.put
+        end
+        SQL->>T: ha_rnd_init
+        loop 表的每一行（ha_rnd_next）
+            SQL->>SQL: m_hash.get → 碰撞时 record_compare
+            SQL->>T: 命中则 ha_update_row / ha_delete_row
+        end
+        SQL->>SQL: m_hash.deinit()
+    end
+    Note over SQL: 事务提交后才推进 Exec_Master_Log_Pos
+```
+
+#### 7. 因果链
+
+```
+无主键 / 无索引
+  ├─ 主库：WHERE 只能全表扫描 → 语句慢 → 事务变长（长事务）
+  └─ 从库：找行无键 → m_key_index = MAX_KEY → Ht（HASH_SCAN + 全表扫描）
+        ├─ 每 event 一次全表扫 → O(event 数 × 表页数)
+        ├─ 每行 make_hash_key(CRC32) + 碰撞时 record_compare
+        └─ 大事务单 worker 串行（MTS 不可拆）
+              → Exec_Master_Log_Pos 停滞 → Seconds_Behind 增长
+```
+
+### ★ 长事务如何传导成主从延迟
+
+两段链：
+
+**主库侧（长事务的成因）**：无索引表的 `UPDATE` / `DELETE` 的 WHERE 只能全表扫描（handler 层 `rnd_next`），语句本身慢；批量 DML 构成大事务。大事务的 binlog 先进 `Binlog_cache_storage`，超过 `binlog_cache_size` 落临时文件（`max_binlog_cache_size` 兜底），提交时整体写出——额外的 IO 与内存。
+
+**从库侧（延迟的直接成因）**：
+
+1. **大事务在 MTS 里不能被拆分**——MTS 以事务为分发单位，一个事务只交给一个 worker（见 [`prpl.md`](prpl.md)），所以大事务是**单 worker 串行**，其他 worker 空转；
+2. 事务内每个 row event 在无主键表上都要**全表扫描**（见上节）；
+3. `Exec_Master_Log_Pos` 只在事务**提交后**推进——执行期间 `Seconds_Behind_Source` 持续增长，且**看不到进度**；
+4. 事务的 undo/redo 在从库集中产生，提交前不能释放。
+
+### 诊断与治理
+
+**诊断**：
+
+| 手段 | 看什么 |
+|---|---|
+| `SHOW PROCESSLIST` / PFS | SQL 线程 State 为 `Searching rows for update`（无索引表定位的典型状态） |
+| `SHOW STATUS LIKE 'Replica_rows_last_search_algorithm_used'` | `TABLE_SCAN` / `HASH_SCAN` / `INDEX_SCAN`——出现 `HASH_SCAN` 且目标表无索引，即"全表扫描" |
+| `SHOW REPLICA STATUS` | `Seconds_Behind_Source` 增长而 `Exec_Master_Log_Pos` 停滞在大事务期间 |
+| `replication_applier_status_by_worker` | 大事务占住一个 worker，其他 worker 空闲 |
+
+**治理（按根治程度）**：
+
+1. **加主键（根治）**：8.0.23+ 可用 GIPK（`sql_generate_invisible_primary_key=ON`）给无主键表自动加隐藏主键（见 [`../../feat/generated_columns.md`](../../feat/generated_columns.md)）；或显式 `ALTER TABLE ... ADD PRIMARY KEY`；
+2. **加索引**：让 `search_key_in_table()` 能找到一个键（PK/UK/普通索引都行），行定位从"全表扫"变"索引扫"——普通索引也能把扫描范围缩小到同键记录；
+3. **拆大事务**：把批量 `DELETE` / `UPDATE` 拆成小批（每批数千行 + 提交），既缩短主库事务，也避免从库面对超长事务；
+4. **不要靠调 `slave_rows_search_algorithms` 解决**：默认已是 `INDEX_SCAN,HASH_SCAN`；关掉 HASH_SCAN 只会退化成更差的 `TABLE_SCAN`（`T` 比 `Ht` 更差）；
+5. **`binlog_row_image` 对定位的影响**：无主键表的 BI 无法用部分列定位，相关取舍见 [`binlog.md`](binlog.md) 的行镜像章节。
+
 ### 位点持久化：两套仓库与 MTS checkpoint
 
 #### 为什么必须 crash-safe 持久化（file+pos 的根本原因）
